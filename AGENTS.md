@@ -1,0 +1,24 @@
+# Instructions for Codex
+
+Read `SPEC.md` first. It's the source of truth for scope, design rules, architecture, and status.
+
+## What you own
+
+- `CloudClient`, `SyncEngine`, `MoonImport`.
+- Don't edit `App`, `LibraryUI` or `ReaderUI`. Claude Code owns those.
+- `Core` is shared. Change it only in a small, separate pull request, merged before dependent work.
+- Only `CloudClient` imports NextcloudKit. Everything else uses the `Core` protocols.
+
+**Phase 0 exception:** one agent sets up the whole project (project, all packages, CI, `Core` models, protocols and mocks, Readium check). The ownership split starts in phase 1.
+
+## How to work
+
+- Work on a feature branch, never directly on `main`. Open small pull requests.
+- Commit with a DCO sign-off: `git commit -s`.
+- Build and run the package tests before opening a pull request. Use MobileBuildMCP for builds and tests.
+- Write unit tests for every package you own (see `SPEC.md` section 8). `MoonImport` tests use the real fixtures in `MoonImport/Tests/Fixtures`.
+- Never modify book files. All app state goes in the sync folder as JSON (see `SPEC.md` section 4).
+
+## When you finish a task
+
+Update the Status table in `SPEC.md` (section 9) with what's done and anything blocking.
