@@ -8,16 +8,21 @@ import NextcloudKit
 public actor CloudClient: CloudFileService {
     private let account: CloudAccount
     private let kit: NextcloudKit
-    private let keychain = NextcloudKeychain()
+    private let credentials: any NextcloudCredentialStore
     private let sessionID = UUID().uuidString
 
     public init(account: CloudAccount) throws {
+        try self.init(account: account, credentials: NextcloudKeychain())
+    }
+
+    init(account: CloudAccount, credentials: any NextcloudCredentialStore) throws {
         guard account.provider == .nextcloud, !account.loginName.isEmpty else {
             throw CloudError.unauthorized
         }
         var account = account
         account.serverURL = try NextcloudSupport.normalizeServer(account.serverURL)
         self.account = account
+        self.credentials = credentials
         kit = NextcloudSupport.makeKit()
     }
 
@@ -132,7 +137,7 @@ public actor CloudClient: CloudFileService {
 
     private func authenticatedRoot() throws -> DAVRoot {
         try Task.checkCancellation()
-        guard let credential = try keychain.load(account) else {
+        guard let credential = try credentials.load(account) else {
             kit.nkCommonInstance.nksessions.remove(account: sessionID)
             throw CloudError.unauthorized
         }

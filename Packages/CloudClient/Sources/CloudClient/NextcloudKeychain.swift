@@ -7,7 +7,13 @@ struct NextcloudCredential: Codable, Sendable {
     let appPassword: String
 }
 
-struct NextcloudKeychain: Sendable {
+protocol NextcloudCredentialStore: Sendable {
+    func load(_ account: CloudAccount) throws -> NextcloudCredential?
+    func save(_ credential: NextcloudCredential, for account: CloudAccount) throws
+    func remove(_ account: CloudAccount) throws
+}
+
+struct NextcloudKeychain: NextcloudCredentialStore {
     func load(_ account: CloudAccount) throws -> NextcloudCredential? {
         var query = query(for: account)
         query[kSecReturnData as String] = true

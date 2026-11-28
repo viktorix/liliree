@@ -5,9 +5,15 @@ import NextcloudKit
 /// Supplies the browser URL and completes Login Flow v2 after the app presents it.
 public actor NextcloudLoginService: CloudLoginService {
     private let kit = NextcloudSupport.makeKit()
-    private let keychain = NextcloudKeychain()
+    private let credentials: any NextcloudCredentialStore
 
-    public init() {}
+    public init() {
+        self.init(credentials: NextcloudKeychain())
+    }
+
+    init(credentials: any NextcloudCredentialStore) {
+        self.credentials = credentials
+    }
 
     public func beginLogin(serverURL: URL) async throws -> LoginFlow {
         let server = try NextcloudSupport.normalizeServer(serverURL)
@@ -72,7 +78,7 @@ public actor NextcloudLoginService: CloudLoginService {
         guard account.provider == .nextcloud else { throw CloudError.unauthorized }
         let server = try NextcloudSupport.normalizeServer(account.serverURL)
         let account = CloudAccount(provider: .nextcloud, serverURL: server, loginName: account.loginName)
-        try keychain.remove(account)
+        try credentials.remove(account)
     }
 
     private func saveCredential(_ appPassword: String, for account: CloudAccount) async throws {
@@ -94,7 +100,7 @@ public actor NextcloudLoginService: CloudLoginService {
         guard let userID = profile.userID, DAVPath.isValidComponent(userID) else {
             throw CloudError.server(statusCode: 200)
         }
-        try keychain.save(NextcloudCredential(userID: userID, appPassword: appPassword), for: account)
+        try credentials.save(NextcloudCredential(userID: userID, appPassword: appPassword), for: account)
     }
 
     private static func validateBrowserURL(_ url: URL) throws {

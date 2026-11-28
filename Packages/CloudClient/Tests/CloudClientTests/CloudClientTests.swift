@@ -1,6 +1,7 @@
 import Core
 import Foundation
 import NextcloudKit
+import os
 import Testing
 @testable import CloudClient
 
@@ -86,23 +87,44 @@ import Testing
     }
 }
 
+@Test func rejectsInsecureLoginAndPollEndpoints() async throws {
+    let https = try #require(URL(string: "https://cloud.example"))
+    let http = try #require(URL(string: "http://cloud.example/login/v2/poll"))
+    let service: any CloudLoginService = NextcloudLoginService(credentials: TestCredentialStore())
+    await #expect(throws: CloudError.invalidServerURL) { try await service.beginLogin(serverURL: http) }
+    let flow = LoginFlow(serverURL: https, loginURL: https, pollEndpoint: http, pollToken: "token")
+    await #expect(throws: CloudError.invalidServerURL) { try await service.completeLogin(flow) }
+}
+
 @Test func signsOutAndRevokesLocalAccessToTheStoredCredential() async throws {
     let account = CloudAccount(
         provider: .nextcloud, serverURL: try #require(URL(string: "https://cloud.example")),
         loginName: UUID().uuidString
     )
-    let keychain = NextcloudKeychain()
-    defer { try? keychain.remove(account) }
-
-    try keychain.save(NextcloudCredential(userID: "reader", appPassword: "old-test-password"), for: account)
-    try keychain.save(NextcloudCredential(userID: "reader", appPassword: "new-test-password"), for: account)
-    #expect(try keychain.load(account)?.appPassword == "new-test-password")
-
-    let service: any CloudLoginService = NextcloudLoginService()
+    let credentials = TestCredentialStore()
+    credentials.save(NextcloudCredential(userID: "reader", appPassword: "test-password"), for: account)
+    let service: any CloudLoginService = NextcloudLoginService(credentials: credentials)
     try await service.signOut(account)
     try await service.signOut(account)
-    #expect(try keychain.load(account) == nil)
+    #expect(credentials.load(account) == nil)
 
-    let files: any CloudFileService = try CloudClient(account: account)
+    let files: any CloudFileService = try CloudClient(account: account, credentials: credentials)
     await #expect(throws: CloudError.unauthorized) { try await files.listFolder(at: "/") }
+}
+
+// The standalone Swift package runner has no Keychain entitlement.
+private struct TestCredentialStore: NextcloudCredentialStore {
+    private let accounts = OSAllocatedUnfairLock(initialState: [CloudAccount: NextcloudCredential]())
+
+    func load(_ account: CloudAccount) -> NextcloudCredential? {
+        accounts.withLock { $0[account] }
+    }
+
+    func save(_ credential: NextcloudCredential, for account: CloudAccount) {
+        accounts.withLock { $0[account] = credential }
+    }
+
+    func remove(_ account: CloudAccount) {
+        accounts.withLock { $0[account] = nil }
+    }
 }
