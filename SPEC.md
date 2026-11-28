@@ -290,7 +290,7 @@ _Agents: update this at the end of each task._
 
 | Phase | Status | Notes |
 |---|---|---|
-| 0 Contract | Done, pending CI on the PR | Xcode project (`Liliree.xcodeproj`, bundle ID `com.liliree.reader`) with six local packages. CI builds the app and runs every package's tests on an iOS simulator (`scripts/test-packages.sh`). `Core` models, protocols, `CoreMocks`. Readium 3.11.1 opens the sample EPUB and PDF in tests and in the app. Phase 1 to-dos: CloudClient doesn't depend on NextcloudKit yet (Codex adds it). App icon is empty. Set the development team before building for a device. |
+| 0 Contract | Done | Merged in #1, CI green. Xcode project (`Liliree.xcodeproj`, bundle ID `com.liliree.reader`) with six local packages. CI builds the app and runs every package's tests on an iOS simulator (`scripts/test-packages.sh`). `Core` models, protocols, `CoreMocks`. Readium 3.11.1 opens the sample EPUB and PDF in tests and in the app. Phase 1 to-dos: CloudClient doesn't depend on NextcloudKit yet (Codex adds it). App icon is empty. Set the development team before building for a device. |
 | 1 Foundation | Not started | |
 | 2 Moon+ import and sync | Not started | Need Moon+ sample files from owner |
 | 3 Progress UX | Not started | |
