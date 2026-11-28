@@ -1,0 +1,136 @@
+import Foundation
+
+/// A signed-in storage account. The app password lives in the Keychain, never here.
+public struct CloudAccount: Hashable, Codable, Sendable {
+    public var provider: BookSource.Provider
+    public var serverURL: URL
+    public var loginName: String
+
+    public init(provider: BookSource.Provider, serverURL: URL, loginName: String) {
+        self.provider = provider
+        self.serverURL = serverURL
+        self.loginName = loginName
+    }
+}
+
+/// A file or folder in a WebDAV listing.
+public struct CloudItem: Hashable, Codable, Sendable, Identifiable {
+    /// Path relative to the user's WebDAV root, starting with "/". Folders don't end with "/".
+    public var path: String
+    public var isFolder: Bool
+    /// Nextcloud `oc:fileid`, when available.
+    public var fileID: String?
+    public var size: Int64?
+    public var modifiedAt: Date?
+    public var etag: String?
+    /// Nextcloud `nc:is-encrypted`: the folder is end-to-end encrypted. Not supported yet.
+    public var isEndToEndEncrypted: Bool
+
+    public init(
+        path: String,
+        isFolder: Bool,
+        fileID: String? = nil,
+        size: Int64? = nil,
+        modifiedAt: Date? = nil,
+        etag: String? = nil,
+        isEndToEndEncrypted: Bool = false
+    ) {
+        self.path = path
+        self.isFolder = isFolder
+        self.fileID = fileID
+        self.size = size
+        self.modifiedAt = modifiedAt
+        self.etag = etag
+        self.isEndToEndEncrypted = isEndToEndEncrypted
+    }
+
+    public var id: String { path }
+    public var name: String { (path as NSString).lastPathComponent }
+    /// `nil` for folders and files the app doesn't read.
+    public var bookFormat: BookFormat? { isFolder ? nil : BookFormat(fileName: name) }
+}
+
+/// Errors from storage, with plain-language messages. Being offline is a normal state:
+/// callers should show cached content, not an alert, for `.offline`.
+public enum CloudError: Error, Equatable, Sendable, LocalizedError {
+    case offline
+    case unauthorized
+    case notFound(path: String)
+    case endToEndEncrypted(path: String)
+    case server(statusCode: Int)
+    case invalidServerURL
+
+    public var errorDescription: String? {
+        switch self {
+        case .offline:
+            String(localized: "You're offline. Showing what's on this device.", bundle: .module)
+        case .unauthorized:
+            String(localized: "Your sign-in expired. Sign in again to keep syncing.", bundle: .module)
+        case .notFound:
+            String(localized: "This file or folder isn't on the server anymore.", bundle: .module)
+        case .endToEndEncrypted:
+            String(localized: "This folder is end-to-end encrypted and isn't supported yet.", bundle: .module)
+        case .server:
+            String(localized: "The server had a problem. Try again later.", bundle: .module)
+        case .invalidServerURL:
+            String(localized: "That doesn't look like a server address.", bundle: .module)
+        }
+    }
+}
+
+/// File access on the user's storage: listing, downloads, and the small JSON files in the
+/// sync folder. Implemented by `CloudClient` (NextcloudKit). Nothing outside `CloudClient`
+/// uses NextcloudKit types.
+public protocol CloudFileService: Sendable {
+    /// Lists the direct children of a folder.
+    func listFolder(at path: String) async throws -> [CloudItem]
+
+    /// Downloads a file to `destination`, replacing anything there.
+    /// `progress` reports 0...1.
+    func download(
+        _ path: String,
+        to destination: URL,
+        progress: (@Sendable (Double) -> Void)?
+    ) async throws
+
+    /// Reads a small file (sync JSON) into memory.
+    func readFile(at path: String) async throws -> Data
+
+    /// Writes a small file (sync JSON), creating missing parent folders.
+    func writeFile(_ data: Data, to path: String) async throws
+
+    func deleteItem(at path: String) async throws
+}
+
+extension CloudFileService {
+    public func download(_ path: String, to destination: URL) async throws {
+        try await download(path, to: destination, progress: nil)
+    }
+}
+
+/// Nextcloud Login Flow v2. Implemented by `CloudClient`.
+public protocol CloudLoginService: Sendable {
+    /// Starts a login. Open `LoginFlow.loginURL` in `ASWebAuthenticationSession`.
+    func beginLogin(serverURL: URL) async throws -> LoginFlow
+
+    /// Polls until the user approves the login, then stores the app password in the
+    /// Keychain and returns the account. Throws `CancellationError` if the task is cancelled.
+    func completeLogin(_ flow: LoginFlow) async throws -> CloudAccount
+
+    func signOut(_ account: CloudAccount) async throws
+}
+
+public struct LoginFlow: Hashable, Sendable {
+    /// The server address the user entered.
+    public var serverURL: URL
+    public var loginURL: URL
+    public var pollEndpoint: URL
+    public var pollToken: String
+
+    public init(serverURL: URL, loginURL: URL, pollEndpoint: URL, pollToken: String) {
+        self.serverURL = serverURL
+        self.loginURL = loginURL
+        self.pollEndpoint = pollEndpoint
+        self.pollToken = pollToken
+    }
+}

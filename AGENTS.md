@@ -16,7 +16,7 @@ Read `SPEC.md` first. It's the source of truth for scope, design rules, architec
 - Work on a feature branch, never directly on `main`. Open small pull requests.
 - Commit with a DCO sign-off: `git commit -s`.
 - Build and run the package tests before opening a pull request. Use MobileBuildMCP for builds and tests.
-- Write unit tests for every package you own (see `SPEC.md` section 8). `MoonImport` tests use the real fixtures in `MoonImport/Tests/Fixtures`.
+- Write unit tests for every package you own (see `SPEC.md` section 8). `MoonImport` tests use the real fixtures in `Packages/MoonImport/Tests/MoonImportTests/Fixtures`.
 - Never modify book files. All app state goes in the sync folder as JSON (see `SPEC.md` section 4).
 
 ## When you finish a task

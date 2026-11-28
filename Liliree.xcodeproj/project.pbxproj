@@ -1,0 +1,402 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		802A29163E6380671C4FDF66 /* Core in Frameworks */ = {isa = PBXBuildFile; productRef = 86E71A8E75CFEFD9CED7EF2E /* Core */; };
+		7C9F36439830FA79A36CAAEF /* CoreMocks in Frameworks */ = {isa = PBXBuildFile; productRef = 87487579778DF5B49EE22729 /* CoreMocks */; };
+		F90956ACB65EF72D6C0E60CC /* CloudClient in Frameworks */ = {isa = PBXBuildFile; productRef = EF3FFDA9306F51BB31EBAC7A /* CloudClient */; };
+		DEF77D93EF8A9B0CCA2959A9 /* SyncEngine in Frameworks */ = {isa = PBXBuildFile; productRef = 119DB05971C55B3C424FB6F9 /* SyncEngine */; };
+		8A8CC84CF301E107120517BB /* MoonImport in Frameworks */ = {isa = PBXBuildFile; productRef = 34BEC91601C8BB1E8B99546C /* MoonImport */; };
+		4E695C7E87DB095EEA94993F /* LibraryUI in Frameworks */ = {isa = PBXBuildFile; productRef = EFE33D5308619434FED9E079 /* LibraryUI */; };
+		748C4594B72646C8D6B388CD /* ReaderUI in Frameworks */ = {isa = PBXBuildFile; productRef = E4686B46E617E133DEF15737 /* ReaderUI */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		7F6D01D6546BCD07518D8398 /* Liliree.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Liliree.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4565108A94BB97C3B58FD949 /* Core */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = Core; sourceTree = "<group>"; };
+		24A7F55C82CF7D7D27E8F203 /* CloudClient */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = CloudClient; sourceTree = "<group>"; };
+		BBF1F47A2FC6987BD0A1C697 /* SyncEngine */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = SyncEngine; sourceTree = "<group>"; };
+		BEF407423E6F9DE0AF30189F /* MoonImport */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = MoonImport; sourceTree = "<group>"; };
+		E94D585CD78F8A5E0F771907 /* LibraryUI */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = LibraryUI; sourceTree = "<group>"; };
+		DCE69F2108319086F2C7F906 /* ReaderUI */ = {isa = PBXFileReference; lastKnownFileType = wrapper; path = ReaderUI; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		721FEBA5BCBB1F89C30DC44B /* App */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = App;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		4FCBC29864E7C7752B7E193F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				802A29163E6380671C4FDF66 /* Core in Frameworks */,
+				7C9F36439830FA79A36CAAEF /* CoreMocks in Frameworks */,
+				F90956ACB65EF72D6C0E60CC /* CloudClient in Frameworks */,
+				DEF77D93EF8A9B0CCA2959A9 /* SyncEngine in Frameworks */,
+				8A8CC84CF301E107120517BB /* MoonImport in Frameworks */,
+				4E695C7E87DB095EEA94993F /* LibraryUI in Frameworks */,
+				748C4594B72646C8D6B388CD /* ReaderUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		71DC27D9F8E3B109C877BFC4 = {
+			isa = PBXGroup;
+			children = (
+				721FEBA5BCBB1F89C30DC44B /* App */,
+				342340C785F061FD17F695FB /* Packages */,
+				113236722DEE1DC96F378B9D /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		342340C785F061FD17F695FB /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				4565108A94BB97C3B58FD949 /* Core */,
+				24A7F55C82CF7D7D27E8F203 /* CloudClient */,
+				BBF1F47A2FC6987BD0A1C697 /* SyncEngine */,
+				BEF407423E6F9DE0AF30189F /* MoonImport */,
+				E94D585CD78F8A5E0F771907 /* LibraryUI */,
+				DCE69F2108319086F2C7F906 /* ReaderUI */,
+			);
+			path = Packages;
+			sourceTree = "<group>";
+		};
+		113236722DEE1DC96F378B9D /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				7F6D01D6546BCD07518D8398 /* Liliree.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		42AEFBAE01D2DFD981F7DA7D /* Liliree */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 449CDAD090025738145986EB /* Build configuration list for PBXNativeTarget "Liliree" */;
+			buildPhases = (
+				C197A1D4E0DE673615AC32CB /* Sources */,
+				4FCBC29864E7C7752B7E193F /* Frameworks */,
+				8A6A452CEE30B0908A47D41D /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				721FEBA5BCBB1F89C30DC44B /* App */,
+			);
+			name = Liliree;
+			packageProductDependencies = (
+				86E71A8E75CFEFD9CED7EF2E /* Core */,
+				87487579778DF5B49EE22729 /* CoreMocks */,
+				EF3FFDA9306F51BB31EBAC7A /* CloudClient */,
+				119DB05971C55B3C424FB6F9 /* SyncEngine */,
+				34BEC91601C8BB1E8B99546C /* MoonImport */,
+				EFE33D5308619434FED9E079 /* LibraryUI */,
+				E4686B46E617E133DEF15737 /* ReaderUI */,
+			);
+			productName = Liliree;
+			productReference = 7F6D01D6546BCD07518D8398 /* Liliree.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		46F86FAA6BBF9AC94A7E4595 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					42AEFBAE01D2DFD981F7DA7D = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = CE36D6306C17890370B358E3 /* Build configuration list for PBXProject "Liliree" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 71DC27D9F8E3B109C877BFC4;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				0FB3F189E5BA4B963D2D657E /* XCLocalSwiftPackageReference "Packages/Core" */,
+				53C3D37DB543AABD0D42FD95 /* XCLocalSwiftPackageReference "Packages/CloudClient" */,
+				22005CE8073828D4EC222B66 /* XCLocalSwiftPackageReference "Packages/SyncEngine" */,
+				1A619447A5F14B63F19C4C6F /* XCLocalSwiftPackageReference "Packages/MoonImport" */,
+				2C457DD50803DD5283637EE1 /* XCLocalSwiftPackageReference "Packages/LibraryUI" */,
+				F8B9BE8EACA4D7B08E75CC0C /* XCLocalSwiftPackageReference "Packages/ReaderUI" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 113236722DEE1DC96F378B9D /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				42AEFBAE01D2DFD981F7DA7D /* Liliree */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		8A6A452CEE30B0908A47D41D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C197A1D4E0DE673615AC32CB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		39449EDF7B151AF1BDA56BF2 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				COPY_PHASE_STRIP = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		453FF012BC101FA2B9706FEF /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				COPY_PHASE_STRIP = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		278C5A3EB8F05FE39E171C50 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Liliree;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.books";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.liliree.reader;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		1AD3193D2AA82BB342AF9019 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = Liliree;
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.books";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = com.liliree.reader;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		CE36D6306C17890370B358E3 /* Build configuration list for PBXProject "Liliree" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				39449EDF7B151AF1BDA56BF2 /* Debug */,
+				453FF012BC101FA2B9706FEF /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		449CDAD090025738145986EB /* Build configuration list for PBXNativeTarget "Liliree" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				278C5A3EB8F05FE39E171C50 /* Debug */,
+				1AD3193D2AA82BB342AF9019 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		0FB3F189E5BA4B963D2D657E /* XCLocalSwiftPackageReference "Packages/Core" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/Core;
+		};
+		53C3D37DB543AABD0D42FD95 /* XCLocalSwiftPackageReference "Packages/CloudClient" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/CloudClient;
+		};
+		22005CE8073828D4EC222B66 /* XCLocalSwiftPackageReference "Packages/SyncEngine" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/SyncEngine;
+		};
+		1A619447A5F14B63F19C4C6F /* XCLocalSwiftPackageReference "Packages/MoonImport" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/MoonImport;
+		};
+		2C457DD50803DD5283637EE1 /* XCLocalSwiftPackageReference "Packages/LibraryUI" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/LibraryUI;
+		};
+		F8B9BE8EACA4D7B08E75CC0C /* XCLocalSwiftPackageReference "Packages/ReaderUI" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/ReaderUI;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		86E71A8E75CFEFD9CED7EF2E /* Core */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0FB3F189E5BA4B963D2D657E /* XCLocalSwiftPackageReference "Packages/Core" */;
+			productName = Core;
+		};
+		87487579778DF5B49EE22729 /* CoreMocks */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0FB3F189E5BA4B963D2D657E /* XCLocalSwiftPackageReference "Packages/Core" */;
+			productName = CoreMocks;
+		};
+		EF3FFDA9306F51BB31EBAC7A /* CloudClient */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 53C3D37DB543AABD0D42FD95 /* XCLocalSwiftPackageReference "Packages/CloudClient" */;
+			productName = CloudClient;
+		};
+		119DB05971C55B3C424FB6F9 /* SyncEngine */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 22005CE8073828D4EC222B66 /* XCLocalSwiftPackageReference "Packages/SyncEngine" */;
+			productName = SyncEngine;
+		};
+		34BEC91601C8BB1E8B99546C /* MoonImport */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 1A619447A5F14B63F19C4C6F /* XCLocalSwiftPackageReference "Packages/MoonImport" */;
+			productName = MoonImport;
+		};
+		EFE33D5308619434FED9E079 /* LibraryUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2C457DD50803DD5283637EE1 /* XCLocalSwiftPackageReference "Packages/LibraryUI" */;
+			productName = LibraryUI;
+		};
+		E4686B46E617E133DEF15737 /* ReaderUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F8B9BE8EACA4D7B08E75CC0C /* XCLocalSwiftPackageReference "Packages/ReaderUI" */;
+			productName = ReaderUI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+}

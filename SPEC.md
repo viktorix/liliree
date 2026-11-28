@@ -97,6 +97,14 @@ Packages/
 - **BookStats** (derived from all devices' sessions): total reading time, started date, finished date, days to finish, average time per page.
 - **Reading speed** for time-left estimates comes from all sessions across all books and devices.
 - **Protocols:** `CloudFileService`, `ProgressSyncService`, `ProgressImporter`. UI depends on protocols, not implementations, so UI work can start against mocks.
+- **As built in phase 0:**
+  - Models are plain `Codable`, `Sendable` value types. SwiftData persistence lives in the app layer, not in `Core`.
+  - `Collection` is named `BookCollection` (avoids clashing with `Swift.Collection`).
+  - Readium locators are stored as `BookLocator`, which has the same JSON shape as Readium's `Locator`. `Core` doesn't depend on Readium; `ReaderUI` converts between the two.
+  - `BookIdentity` holds the re-link fields (book key, Nextcloud file ID, EPUB identifier, file name).
+  - One extra protocol, `CloudLoginService` (Login Flow v2), so the login UI can also be built against a mock.
+  - `CloudError` carries the plain-language error messages.
+  - Mocks and two sample books (an original EPUB and PDF) are in the `CoreMocks` product of the `Core` package.
 
 ### Sync storage (provider-agnostic)
 
@@ -187,7 +195,7 @@ Each phase ends with a build on a real device via TestFlight.
 - Show a preview: matched books, unmatched files, and any book where local progress is newer.
 - Apply on confirm. Never overwrite newer progress without asking.
 
-**Format note:** Moon+ stores per-book position files (believed to be `.po` files in a hidden Moon+ folder). The format is undocumented. **First task: reverse-engineer it from real sample files from the owner's server.** Put anonymized samples in `MoonImport/Tests/Fixtures`. Map Moon+ positions to Readium locators (chapter + offset or percent, whichever proves reliable).
+**Format note:** Moon+ stores per-book position files (believed to be `.po` files in a hidden Moon+ folder). The format is undocumented. **First task: reverse-engineer it from real sample files from the owner's server.** Put anonymized samples in `Packages/MoonImport/Tests/MoonImportTests/Fixtures`. Map Moon+ positions to Readium locators (chapter + offset or percent, whichever proves reliable).
 
 **Progress and state sync**
 - Save progress locally on every page turn. Push to storage on pause, background, and close (debounced).
@@ -282,7 +290,7 @@ _Agents: update this at the end of each task._
 
 | Phase | Status | Notes |
 |---|---|---|
-| 0 Contract | Not started | Repo created; SPEC, CLAUDE, AGENTS, LICENSE, COPYING.iOS, CONTRIBUTING added |
+| 0 Contract | Done, pending CI on the PR | Xcode project (`Liliree.xcodeproj`, bundle ID `com.liliree.reader`) with six local packages. CI builds the app and runs every package's tests on an iOS simulator (`scripts/test-packages.sh`). `Core` models, protocols, `CoreMocks`. Readium 3.11.1 opens the sample EPUB and PDF in tests and in the app. Phase 1 to-dos: CloudClient doesn't depend on NextcloudKit yet (Codex adds it). App icon is empty. Set the development team before building for a device. |
 | 1 Foundation | Not started | |
 | 2 Moon+ import and sync | Not started | Need Moon+ sample files from owner |
 | 3 Progress UX | Not started | |
