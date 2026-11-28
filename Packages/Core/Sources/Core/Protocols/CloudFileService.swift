@@ -100,11 +100,25 @@ public protocol CloudFileService: Sendable {
     func writeFile(_ data: Data, to path: String) async throws
 
     func deleteItem(at path: String) async throws
+
+    /// Returns cover image data for a book without downloading the whole file, or `nil` if no
+    /// cover is available this way (no server preview, not a book, no cover in the file).
+    /// Never throws for "no cover"; throws only for real failures such as `.offline`.
+    ///
+    /// The image is encoded (JPEG or PNG) and its longest side is at most `maxPixelSize`
+    /// pixels, when the source allows. Callers cache the result.
+    ///
+    /// Has a default implementation that returns `nil`, for providers that can't do this.
+    func fetchCover(for item: CloudItem, maxPixelSize: Int) async throws -> Data?
 }
 
 extension CloudFileService {
     public func download(_ path: String, to destination: URL) async throws {
         try await download(path, to: destination, progress: nil)
+    }
+
+    public func fetchCover(for item: CloudItem, maxPixelSize: Int) async throws -> Data? {
+        nil
     }
 }
 
