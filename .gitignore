@@ -11,3 +11,6 @@ DerivedData/
 .build/
 .swiftpm/
 Packages/*/Package.resolved
+
+# Per-developer signing (see Local.xcconfig.example)
+Local.xcconfig

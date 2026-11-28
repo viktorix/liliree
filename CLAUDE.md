@@ -17,6 +17,7 @@ Read `SPEC.md` first. It's the source of truth for scope, design rules, architec
 - Build and test before opening a pull request. Use MobileBuildMCP to build, run the simulator, and take screenshots to check UI work.
 - Depend on `Core` protocols and mocks, not on other packages' implementations.
 - Follow the design rules in `SPEC.md` section 2. Apple Books is the reference. When in doubt, leave it out.
+- Changes to `Liliree.xcodeproj/project.pbxproj` go in their own small PR, merged before dependent work. Don't change the project file in a feature PR if the other agent has an open PR that touches it.
 
 ## When you finish a task
 

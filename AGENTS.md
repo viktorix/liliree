@@ -18,6 +18,7 @@ Read `SPEC.md` first. It's the source of truth for scope, design rules, architec
 - Build and run the package tests before opening a pull request. Use MobileBuildMCP for builds and tests.
 - Write unit tests for every package you own (see `SPEC.md` section 8). `MoonImport` tests use the real fixtures in `Packages/MoonImport/Tests/MoonImportTests/Fixtures`.
 - Never modify book files. All app state goes in the sync folder as JSON (see `SPEC.md` section 4).
+- Changes to `Liliree.xcodeproj/project.pbxproj` go in their own small PR, merged before dependent work. Don't change the project file in a feature PR if the other agent has an open PR that touches it.
 
 ## When you finish a task
 
