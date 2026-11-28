@@ -11,12 +11,23 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Core"),
+        .package(url: "https://github.com/nextcloud/NextcloudKit.git", exact: "7.6.5"),
     ],
     targets: [
-        .target(name: "CloudClient", dependencies: [.product(name: "Core", package: "Core")]),
+        .target(
+            name: "CloudClient",
+            dependencies: [
+                .product(name: "Core", package: "Core"),
+                .product(name: "NextcloudKit", package: "NextcloudKit"),
+            ]
+        ),
         .testTarget(
             name: "CloudClientTests",
-            dependencies: ["CloudClient", .product(name: "CoreMocks", package: "Core")]
+            dependencies: [
+                "CloudClient",
+                .product(name: "Core", package: "Core"),
+                .product(name: "NextcloudKit", package: "NextcloudKit"),
+            ]
         ),
     ]
 )
