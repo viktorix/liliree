@@ -14,6 +14,7 @@ Read `SPEC.md` first. It's the source of truth for scope, design rules, and arch
 
 - Work on a feature branch, never directly on `main`. Open small pull requests.
 - Commit with a DCO sign-off: `git commit -s`.
+- Don't add Claude Code session links (`Claude-Session:` lines or `claude.ai/code/session_...` URLs) to commit messages or pull request descriptions.
 - Open pull requests as drafts while you're still working. Mark them ready for review (`gh pr ready`) only when local builds and tests pass. CI doesn't run on drafts.
 - Build and test before opening a pull request. Use MobileBuildMCP to build, run the simulator, and take screenshots to check UI work.
 - Depend on `Core` protocols and mocks, not on other packages' implementations.
