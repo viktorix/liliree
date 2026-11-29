@@ -8,6 +8,11 @@ public enum SampleBooks {
     /// A three-page PDF: "A Small Sample PDF".
     public static var pdfURL: URL { resource("sample.pdf") }
 
+    /// 600×900 PNG covers the mock cloud returns from `fetchCover`. Generated, not bundled:
+    /// the sample files themselves have no cover image.
+    public static let epubCoverPNG = CoverRenderer.png(width: 600, height: 900, red: 0.20, green: 0.33, blue: 0.55)
+    public static let pdfCoverPNG = CoverRenderer.png(width: 600, height: 900, red: 0.55, green: 0.27, blue: 0.20)
+
     public static let epubIdentifier = "urn:uuid:7d1c2f0e-4b8a-4c55-9a51-6c1f6b0f2a11"
 
     /// Library entries for the samples, already "downloaded" (pointing at the bundled files).

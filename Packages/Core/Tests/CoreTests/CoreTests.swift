@@ -1,6 +1,7 @@
 import Core
 import CoreMocks
 import Foundation
+import ImageIO
 import Testing
 
 @Suite struct BookKeyTests {
@@ -139,5 +140,73 @@ import Testing
 
     @Test func errorsHavePlainLanguageMessages() {
         #expect(CloudError.endToEndEncrypted(path: "/x").localizedDescription == "This folder is end-to-end encrypted and isn't supported yet.")
+    }
+}
+
+@Suite struct CoverFetchTests {
+    private func pixelSize(of data: Data) throws -> (width: Int, height: Int) {
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        let properties = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        return (try #require(properties[kCGImagePropertyPixelWidth] as? Int), try #require(properties[kCGImagePropertyPixelHeight] as? Int))
+    }
+
+    private func item(_ path: String, in cloud: MockCloudFileService) async throws -> CloudItem {
+        let parent = (path as NSString).deletingLastPathComponent
+        return try #require(try await cloud.listFolder(at: parent).first { $0.path == path })
+    }
+
+    @Test func returnsSampleCoversWithinMaxPixelSize() async throws {
+        let cloud = MockCloudFileService()
+        for path in ["/Books/A Small Sample Book.epub", "/Books/A Small Sample PDF.pdf"] {
+            let data = try #require(try await cloud.fetchCover(for: try await item(path, in: cloud), maxPixelSize: 300))
+            let size = try pixelSize(of: data)
+            #expect(max(size.width, size.height) == 300)
+            #expect(size.width < size.height, "Keeps the cover's portrait aspect")
+        }
+        #expect(await cloud.coverFetchCount == 2)
+    }
+
+    @Test func smallCoversAreNotScaledUp() async throws {
+        let cloud = MockCloudFileService()
+        let data = try #require(try await cloud.fetchCover(for: try await item("/Books/A Small Sample Book.epub", in: cloud), maxPixelSize: 2000))
+        #expect(data == SampleBooks.epubCoverPNG)
+    }
+
+    @Test func returnsNilWhenThereIsNoCover() async throws {
+        let cloud = MockCloudFileService()
+        #expect(try await cloud.fetchCover(for: try await item("/Books/Notes.txt", in: cloud), maxPixelSize: 300) == nil)
+        #expect(try await cloud.fetchCover(for: try await item("/Books", in: cloud), maxPixelSize: 300) == nil)
+        await cloud.setCover(nil, for: "/Books/A Small Sample PDF.pdf")
+        #expect(try await cloud.fetchCover(for: try await item("/Books/A Small Sample PDF.pdf", in: cloud), maxPixelSize: 300) == nil)
+    }
+
+    @Test func customCoversCanBeSet() async throws {
+        let cloud = MockCloudFileService(includeSampleLibrary: false)
+        await cloud.addFile("/Shelf/Mine.epub", data: Data("book".utf8))
+        await cloud.setCover(SampleBooks.pdfCoverPNG, for: "/Shelf/Mine.epub")
+        let data = try await cloud.fetchCover(for: try await item("/Shelf/Mine.epub", in: cloud), maxPixelSize: 900)
+        #expect(data == SampleBooks.pdfCoverPNG)
+    }
+
+    @Test func failuresStillThrow() async throws {
+        let cloud = MockCloudFileService()
+        let book = try await item("/Books/A Small Sample Book.epub", in: cloud)
+        await cloud.setFailure(.offline)
+        await #expect(throws: CloudError.offline) { try await cloud.fetchCover(for: book, maxPixelSize: 300) }
+        await cloud.setFailure(nil)
+        let gone = CloudItem(path: "/Books/Gone.epub", isFolder: false)
+        await #expect(throws: CloudError.notFound(path: "/Books/Gone.epub")) { try await cloud.fetchCover(for: gone, maxPixelSize: 300) }
+    }
+
+    @Test func defaultImplementationReturnsNil() async throws {
+        struct NoCovers: CloudFileService {
+            func listFolder(at path: String) async throws -> [CloudItem] { [] }
+            func download(_ path: String, to destination: URL, progress: (@Sendable (Double) -> Void)?) async throws {}
+            func readFile(at path: String) async throws -> Data { Data() }
+            func writeFile(_ data: Data, to path: String) async throws {}
+            func deleteItem(at path: String) async throws {}
+        }
+        let service: any CloudFileService = NoCovers()
+        #expect(try await service.fetchCover(for: CloudItem(path: "/a.epub", isFolder: false), maxPixelSize: 300) == nil)
     }
 }
