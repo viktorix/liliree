@@ -1,18 +1,18 @@
 The Liliree developers are aware that the terms of service that
 apply to apps distributed via Apple's App Store services may conflict
-with rights granted under the Liliree license, the GNU General
+with rights granted under the Liliree license, the GNU Affero General
 Public License, version 3 or (at your option) any later version. The
 copyright holders of Liliree do not wish this conflict to prevent the
-otherwise-compliant distribution of Liliree or derived apps via
-the App Store. Therefore, we have committed not to pursue any license
-violation that results solely from the conflict between the GNU GPLv3
+otherwise-compliant distribution of Liliree or derived apps via the
+App Store. Therefore, we have committed not to pursue any license
+violation that results solely from the conflict between the GNU AGPLv3
 or any later version and the Apple App Store terms of service. In
-other words, as long as you comply with the GPL in all other respects,
+other words, as long as you comply with the AGPL in all other respects,
 including its requirements to provide users with source code and the
 text of the license, we will not object to your distribution of
 Liliree through the App Store.
 
-This exception covers the whole Liliree project. Third-party
-dependencies keep their own licenses and exceptions (for example,
-NextcloudKit is GPLv3 or later with its own App Store exception, and
-the Readium Swift Toolkit is BSD-licensed).
+This statement covers Liliree's own code. Third-party dependencies
+keep their own licenses and exceptions (for example, NextcloudKit is
+GPLv3 or later with its own App Store exception, and the Readium Swift
+Toolkit is BSD-licensed).

@@ -59,7 +59,7 @@ Simple and minimalist, like Apple's own apps. **Apple Books is the reference app
 | Nextcloud | [NextcloudKit](https://github.com/nextcloud/NextcloudKit) for login, WebDAV listing and downloads |
 | Dictionary | System "Look Up" (`UIReferenceLibraryViewController` / text selection menu) |
 | Dependencies | Swift Package Manager only. Keep third-party packages to a minimum |
-| License | GPLv3 or later, with App Store exception (see section 7) |
+| License | AGPLv3 or later, with App Store exception (see section 7) |
 
 **NextcloudKit:** use it behind the `CloudFileService` protocol. Only `CloudClient` imports it. The rest of the app never touches NextcloudKit types directly, so it stays swappable.
 
@@ -240,7 +240,7 @@ Each phase ends with a build on a real device via TestFlight.
 
 - Highlights and notes, plus import from Moon+ (likely from Moon+ backup files; format to investigate).
 - Generic third-party WebDAV servers.
-- **E2EE folder support:** implement Nextcloud's end-to-end encryption protocol (key setup with recovery phrase, encrypted metadata, folder locking). Since the app is GPLv3, reuse the E2EE implementation from Nextcloud's official iOS app where possible.
+- **E2EE folder support:** implement Nextcloud's end-to-end encryption protocol (key setup with recovery phrase, encrypted metadata, folder locking). Our AGPLv3 license can combine with GPLv3 code, so reuse the E2EE implementation from Nextcloud's official iOS app where possible.
 - Possible future: Markdown support. Not committed. Don't build anything for it yet, and don't add structure that only exists to support it.
 - Business model (paid upfront vs. free with a one-time purchase) and App Store submission.
 - Open questions: self-signed certificate support, HTTP on local networks, iPad-specific layout.
@@ -266,10 +266,11 @@ Split by package. Never edit the same package in parallel.
 
 ## 7. License and contributions
 
-- **License:** GPLv3 or later. Required because we use NextcloudKit (GPLv3). Readium (BSD) is compatible.
-- **App Store exception:** in `COPYING.iOS`, using the same wording NextcloudKit uses, covering the whole project.
-- **Contributions:** `CONTRIBUTING.md` states that contributions are accepted under GPLv3 or later including the App Store exception. Contributors confirm with a DCO sign-off (`git commit -s`). Set this up before the first outside pull request.
-- **Repo files:** `LICENSE` (GPLv3 text), `COPYING.iOS` (App Store exception), `CONTRIBUTING.md`, and a third-party licenses screen in Settings (NextcloudKit, Readium, and their dependencies).
+- **License:** AGPLv3 or later for Liliree's own code. NextcloudKit stays GPLv3 with its own App Store exception; section 13 of GPLv3 and AGPLv3 allows combining the two. Readium (BSD) is compatible.
+- **App Store exception:** in `COPYING.iOS`, using the same wording NextcloudKit uses (adapted to AGPL), covering Liliree's own code.
+- **Contributions:** `CONTRIBUTING.md` states that contributions are accepted under AGPLv3 or later including the App Store exception. Contributors confirm with a DCO sign-off (`git commit -s`). No CLA.
+- **Repo files:** `LICENSE` (AGPLv3 text), `COPYING.iOS` (App Store exception), `CONTRIBUTING.md`, `TRADEMARK.md`, `SECURITY.md`, and a third-party licenses screen in Settings (NextcloudKit, Readium, and their dependencies).
+- **Trademark:** the license doesn't cover the "Liliree" name or icon. Forks must use a different name and icon (`TRADEMARK.md`).
 - **Paid distribution:** the App Store build is paid. Source stays public.
 
 ---
