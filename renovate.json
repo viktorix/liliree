@@ -1,0 +1,28 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "timezone": "America/Toronto",
+  "schedule": ["before 6am on monday"],
+  "prConcurrentLimit": 3,
+  "labels": ["dependencies"],
+  "gitAuthor": "renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>",
+  "commitBody": "Signed-off-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>",
+  "packageRules": [
+    {
+      "description": "Raise Swift package minimums so updates reach Package.swift, not only Package.resolved",
+      "matchManagers": ["swift"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "NextcloudKit lives in CloudClient (owned by Codex). Label for review",
+      "matchManagers": ["swift"],
+      "matchPackageNames": ["/NextcloudKit/"],
+      "addLabels": ["cloudclient"]
+    },
+    {
+      "description": "One PR for all GitHub Actions updates",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions"
+    }
+  ]
+}
