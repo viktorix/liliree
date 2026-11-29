@@ -1,6 +1,6 @@
 # Instructions for Claude Code
 
-Read `SPEC.md` first. It's the source of truth for scope, design rules, architecture, and status.
+Read `SPEC.md` first. It's the source of truth for scope, design rules, and architecture. Status is in `STATUS.md`.
 
 ## What you own
 
@@ -21,4 +21,4 @@ Read `SPEC.md` first. It's the source of truth for scope, design rules, architec
 
 ## When you finish a task
 
-Update the Status table in `SPEC.md` (section 9) with what's done and anything blocking.
+Update your packages' bullets in `STATUS.md` with what's done and anything blocking. Don't edit the other agent's bullets.
