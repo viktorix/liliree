@@ -54,7 +54,7 @@ Simple and minimalist, like Apple's own apps. **Apple Books is the reference app
 | UI | SwiftUI |
 | Minimum OS | iOS 18 (iPhone first, iPad via adaptive layout) |
 | EPUB and PDF | [Readium Swift Toolkit](https://github.com/readium/swift-toolkit) (BSD license, Swift Package Manager). Uses PDFKit under the hood for PDF |
-| Persistence | SwiftData |
+| Persistence | Local JSON cache on device (`LibraryUI`'s `LibraryDirectory`: library folders, books, paths to downloads and covers). Replaceable later (e.g. SwiftData) without touching other modules. The sync folder stays the source of truth for app state |
 | Credentials | Keychain |
 | Nextcloud | [NextcloudKit](https://github.com/nextcloud/NextcloudKit) for login, WebDAV listing and downloads |
 | Dictionary | System "Look Up" (`UIReferenceLibraryViewController` / text selection menu) |
@@ -260,7 +260,7 @@ Split by package. Never edit the same package in parallel.
 **Workflow**
 - One branch per task, small PRs, CI must pass before merge.
 - Changes to `Core` protocols: open a PR first, merge, then both agents rebase.
-- Each agent updates the "Status" section below at the end of a task.
+- Each agent updates its own packages in `STATUS.md` at the end of a task.
 
 ---
 
@@ -286,13 +286,4 @@ Split by package. Never edit the same package in parallel.
 
 ## 9. Status
 
-_Agents: update this at the end of each task._
-
-| Phase | Status | Notes |
-|---|---|---|
-| 0 Contract | Done | Merged in #1, CI green. Xcode project (`Liliree.xcodeproj`, bundle ID `com.liliree.reader`) with six local packages. CI builds the app and runs every package's tests on an iOS simulator (`scripts/test-packages.sh`). `Core` models, protocols, `CoreMocks`. Readium 3.11.1 opens the sample EPUB and PDF in tests and in the app. App icon is empty. Set the development team before building for a device. |
-| 1 Foundation | In progress | **UI (Claude Code), against Core mocks:** library cover grid (sections per library folder + "On This Device", search, pull to refresh, download on open with progress, context menu to remove download / delete local book, covers from EPUB metadata or first PDF page after download), folder picker with E2EE folders shown but not choosable, Settings (library folders, default reading mode). Reader: paged/scroll via Readium, center tap toggles controls, "Aa" sheet with theme (Auto/Light/Dark), font (System, New York, Georgia, Iowan), text size, line spacing, margins, per-book reading mode stored in `MetadataOverride`; reopens at last position and saves progress on every page turn through `ProgressSyncService`. Open from other apps: EPUB/PDF document types in `App/Info.plist`, files copied into the library as "On This Device", deduped by book key. **Notes:** the library cache is a JSON file (`LibraryUI/LibraryDirectory`), not SwiftData; easy to swap later. Server books show a placeholder cover until downloaded. **To do:** login screen (waiting for CloudClient), swap mocks for CloudClient/SyncEngine in `App/LilireeApp.swift`, test on a device. **CloudClient (Codex):** CloudClient implements the Core login and file services with NextcloudKit 7.6.5. It stores app passwords in the Keychain, lists WebDAV folders, downloads files, and identifies and rejects E2EE folders. App integration and verification against a live Nextcloud server are pending. Remote covers ([#6](https://github.com/viktorix/liliree/issues/6)) await the Core cover API. |
-| 2 Moon+ import and sync | Not started | Need Moon+ sample files from owner |
-| 3 Progress UX | Not started | |
-| 4 Polish | Not started | |
-| 5 Later | Not started | |
+Status is tracked per phase and package in [`STATUS.md`](STATUS.md).

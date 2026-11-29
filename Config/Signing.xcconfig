@@ -1,0 +1,8 @@
+// Base configuration for the Liliree app target.
+//
+// Signing settings are per developer, so they live in Local.xcconfig at the repo root,
+// which is gitignored. Copy Local.xcconfig.example to Local.xcconfig and set your team.
+// The include is optional (`#include?`): without the file the app still builds, unsigned
+// for the simulator, as in CI.
+
+#include? "../Local.xcconfig"

@@ -1,0 +1,76 @@
+# Status
+
+What's done and what's blocking, per phase and package. Scope and phases are in `SPEC.md` section 5.
+
+**Rules for agents**
+- At the end of each task, update the bullets for the packages you own (see `SPEC.md` section 6). Don't edit another agent's bullets.
+- `Core` is shared. Whoever changes it updates its bullets.
+- Update a phase's **Status** line when the phase changes state. When a phase starts, add a list for each package that has work in it.
+
+---
+
+## Phase 0: Contract
+
+**Status:** Done. Merged in #1, CI green.
+
+### App
+- Xcode project (`Liliree.xcodeproj`, bundle ID `com.liliree.reader`) with six local packages.
+- CI builds the app and runs every package's tests on an iOS simulator (`scripts/test-packages.sh`).
+- App icon is empty.
+- Set the development team before building for a device.
+
+### Core
+- Models, protocols, `CoreMocks`.
+
+### ReaderUI
+- Readium 3.11.1 opens the sample EPUB and PDF in tests and in the app.
+
+## Phase 1: Foundation
+
+**Status:** In progress.
+
+### App
+- Open from other apps: EPUB/PDF document types in `App/Info.plist`. Files are copied into the library as "On This Device", deduped by book key.
+- Settings: library folders, default reading mode.
+- Signing: copy `Local.xcconfig.example` to `Local.xcconfig` and set `DEVELOPMENT_TEAM` to build for a device.
+- To do: login screen (waiting for CloudClient), swap mocks for CloudClient/SyncEngine in `App/LilireeApp.swift`, test on a device.
+
+### Core
+- `CloudFileService.fetchCover(for:maxPixelSize:)` (#8). The default implementation returns `nil`; `MockCloudFileService` returns sample covers.
+
+### LibraryUI
+- Built against Core mocks.
+- Library cover grid: sections per library folder + "On This Device", search, pull to refresh, download on open with progress, context menu to remove download / delete local book.
+- Covers come from EPUB metadata or the first PDF page after download. Server books show a placeholder cover until downloaded.
+- Folder picker: E2EE folders shown but not choosable.
+- The library cache is a JSON file (`LibraryUI/LibraryDirectory`), not SwiftData; `SPEC.md` section 3 says so. Easy to swap later.
+- Follow-up: covers without downloading ([#6](https://github.com/viktorix/liliree/issues/6): Core PR, then CloudClient, then LibraryUI).
+
+### ReaderUI
+- Built against Core mocks.
+- Paged/scroll via Readium. Center tap toggles controls.
+- "Aa" sheet: theme (Auto/Light/Dark), font (System, New York, Georgia, Iowan), text size, line spacing, margins, per-book reading mode stored in `MetadataOverride`.
+- Reopens at last position and saves progress on every page turn through `ProgressSyncService`.
+- Follow-up: PDF cut off on the iPhone Duo simulator ([#5](https://github.com/viktorix/liliree/issues/5), low priority).
+
+### CloudClient
+- CloudClient implements the Core login and file services with NextcloudKit 7.6.5.
+- It stores app passwords in the Keychain, lists WebDAV folders, downloads files, and identifies and rejects E2EE folders.
+- App integration and verification against a live Nextcloud server are pending.
+- Remote covers ([#6](https://github.com/viktorix/liliree/issues/6)) await the Core cover API.
+
+## Phase 2: Moon+ import and sync
+
+**Status:** Not started. Need Moon+ sample files from owner.
+
+## Phase 3: Progress UX
+
+**Status:** Not started.
+
+## Phase 4: Polish
+
+**Status:** Not started.
+
+## Phase 5: Later
+
+**Status:** Not started.
