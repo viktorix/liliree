@@ -34,7 +34,10 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Settings: library folders, default reading mode.
 - Signing: copy `Local.xcconfig.example` to `Local.xcconfig` and set `DEVELOPMENT_TEAM` to build for a device.
 - Sign in: the empty library and Settings offer "Sign In". The account (server and login name, no password) is saved in `account.json`. Settings shows the account and "Sign Out", which removes the Keychain item, the library folders, and server books with their downloads. Books on This Device stay.
-- To do: swap mocks for CloudClient in `App/LilireeApp.swift`, test on a device against a live server.
+- The app runs on CloudClient (`NextcloudLoginService`, and `CloudClient` for the signed-in account). The library is rebuilt for the new account when you sign in or out. While signed out, leftover server books are cleared at launch.
+- Progress is still saved on this device only, through `MockProgressSyncService`, until SyncEngine lands.
+- The Core mocks remain for previews and tests. In DEBUG builds, `-LilireeUseMocks YES` runs the app on them for screenshots and automation.
+- To do: sign in, list, download and fetch covers against a live Nextcloud server on a device.
 
 ### Core
 - `CloudFileService.fetchCover(for:maxPixelSize:)` (#8). The default implementation returns `nil`; `MockCloudFileService` returns sample covers.
