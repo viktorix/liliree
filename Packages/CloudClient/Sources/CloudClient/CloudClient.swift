@@ -9,13 +9,18 @@ public actor CloudClient: CloudFileService {
     private let account: CloudAccount
     private let kit: NextcloudKit
     private let credentials: any NextcloudCredentialStore
+    private let coverTransport: CoverTransport?
     private let sessionID = UUID().uuidString
 
     public init(account: CloudAccount) throws {
         try self.init(account: account, credentials: NextcloudKeychain())
     }
 
-    init(account: CloudAccount, credentials: any NextcloudCredentialStore) throws {
+    init(
+        account: CloudAccount,
+        credentials: any NextcloudCredentialStore,
+        coverTransport: CoverTransport? = nil
+    ) throws {
         guard account.provider == .nextcloud, !account.loginName.isEmpty else {
             throw CloudError.unauthorized
         }
@@ -23,6 +28,7 @@ public actor CloudClient: CloudFileService {
         account.serverURL = try NextcloudSupport.normalizeServer(account.serverURL)
         self.account = account
         self.credentials = credentials
+        self.coverTransport = coverTransport
         kit = NextcloudSupport.makeKit()
     }
 
@@ -32,7 +38,7 @@ public actor CloudClient: CloudFileService {
 
     public func listFolder(at path: String) async throws -> [CloudItem] {
         let path = try DAVPath(path)
-        let root = try authenticatedRoot()
+        let root = try authenticatedSession().root
         let items = try await properties(at: path, root: root, depth: "1", folderURL: true)
         try Self.requireFolder(at: path, in: items)
 
@@ -47,7 +53,7 @@ public actor CloudClient: CloudFileService {
         progress: (@Sendable (Double) -> Void)?
     ) async throws {
         let path = try DAVPath(path)
-        let root = try authenticatedRoot()
+        let root = try authenticatedSession().root
         let manager = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try manager.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -87,7 +93,7 @@ public actor CloudClient: CloudFileService {
 
     public func writeFile(_ data: Data, to path: String) async throws {
         let path = try Self.syncJSONPath(path)
-        let root = try authenticatedRoot()
+        let root = try authenticatedSession().root
         for folder in path.parent.ancestors {
             do {
                 try await requireFolder(at: folder, root: root)
@@ -121,7 +127,7 @@ public actor CloudClient: CloudFileService {
 
     public func deleteItem(at path: String) async throws {
         let path = try Self.syncJSONPath(path)
-        let root = try authenticatedRoot()
+        let root = try authenticatedSession().root
         for folder in path.parent.ancestors {
             try await requireFolder(at: folder, root: root)
         }
@@ -135,7 +141,45 @@ public actor CloudClient: CloudFileService {
         try NextcloudSupport.check(result.error, path: path.value)
     }
 
-    private func authenticatedRoot() throws -> DAVRoot {
+    public func fetchCover(for item: CloudItem, maxPixelSize: Int) async throws -> Data? {
+        try Task.checkCancellation()
+        guard maxPixelSize > 0, !item.isEndToEndEncrypted, let format = item.bookFormat else { return nil }
+        let path = try DAVPath(item.path)
+        let session = try authenticatedSession()
+        guard let url = try session.root.sdkURL(path).encodedToUrl?.asURL() else { throw CloudError.notFound(path: item.path) }
+        let basicAuth = Data((account.loginName + ":" + session.credential.appPassword).utf8).base64EncodedString()
+        let transport = coverTransport ?? CoverTransport(
+            preview: { [kit, sessionID] fileID, size, etag in
+                let result = try await nextcloudRequest { task in
+                    await kit.downloadPreviewAsync(
+                        fileId: fileID, width: size, height: size, etag: etag,
+                        crop: 1, account: sessionID, taskHandler: task
+                    )
+                }
+                try Task.checkCancellation()
+                let status = result.responseData?.response?.statusCode
+                if status == 404 { return CoverHTTPResponse(status: 404) }
+                // A 2xx preview with no body is also a cover miss.
+                if let status, (200..<300).contains(status), result.responseData?.data?.isEmpty != false {
+                    return CoverHTTPResponse(status: status)
+                }
+                try NextcloudSupport.check(result.error, path: path.value)
+                return CoverHTTPResponse(status: status ?? 200, data: result.responseData?.data ?? Data())
+            },
+            range: { request, limit in
+                do {
+                    return try await CoverTransport.readRange(request, byteLimit: limit)
+                } catch let error as URLError {
+                    try NextcloudSupport.check(NKError(error: error), path: path.value)
+                    throw error
+                }
+            }
+        )
+        let cover = RemoteCover(transport: transport, webDAVURL: url, authorization: "Basic " + basicAuth)
+        return try await cover.fetch(item: item, format: format, pixelSize: min(maxPixelSize, 4096))
+    }
+
+    private func authenticatedSession() throws -> (root: DAVRoot, credential: NextcloudCredential) {
         try Task.checkCancellation()
         guard let credential = try credentials.load(account) else {
             kit.nkCommonInstance.nksessions.remove(account: sessionID)
@@ -145,7 +189,7 @@ public actor CloudClient: CloudFileService {
         if session?.password != credential.appPassword || session?.userId != credential.userID {
             NextcloudSupport.installSession(in: kit, id: sessionID, account: account, credential: credential)
         }
-        return DAVRoot(server: account.serverURL, userID: credential.userID)
+        return (DAVRoot(server: account.serverURL, userID: credential.userID), credential)
     }
 
     private func properties(at path: DAVPath, root: DAVRoot, depth: String, folderURL: Bool = false) async throws -> [CloudItem] {

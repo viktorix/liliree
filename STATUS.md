@@ -57,7 +57,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - CloudClient implements the Core login and file services with NextcloudKit 7.6.5.
 - It stores app passwords in the Keychain, lists WebDAV folders, downloads files, and identifies and rejects E2EE folders.
 - App integration and verification against a live Nextcloud server are pending.
-- Remote covers ([#6](https://github.com/viktorix/liliree/issues/6)) await the Core cover API.
+- Remote cover fetching ([#6](https://github.com/viktorix/liliree/issues/6)) uses the Core API from #8 and is implemented in #10. CloudClient tries authenticated Nextcloud previews first, then uses bounded WebDAV range reads for EPUBs. LibraryUI integration and live server verification are pending.
 
 ## Phase 2: Moon+ import and sync
 
