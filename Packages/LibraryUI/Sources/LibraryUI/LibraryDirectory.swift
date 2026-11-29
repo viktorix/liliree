@@ -7,7 +7,9 @@ import Foundation
 /// <root>/library.json   Library folders and books (a cache of the server, plus local books)
 /// <root>/Downloads/     Downloaded server books, excluded from backup
 /// <root>/Local/         Books opened from other apps. The only copy, so it's backed up
-/// <root>/Covers/        Cover images
+/// <root>/Covers/        Cover images read from downloaded and local books
+/// <root>/RemoteCovers/  Covers fetched from the server for books not downloaded yet.
+///                       A cache, excluded from backup
 /// ```
 ///
 /// Paths are stored relative to the root, because the app's container path can change
@@ -28,6 +30,7 @@ public struct LibraryDirectory: Sendable {
     var downloads: URL { root.appending(path: "Downloads", directoryHint: .isDirectory) }
     var local: URL { root.appending(path: "Local", directoryHint: .isDirectory) }
     var covers: URL { root.appending(path: "Covers", directoryHint: .isDirectory) }
+    var remoteCovers: URL { root.appending(path: "RemoteCovers", directoryHint: .isDirectory) }
 
     func isInInbox(_ url: URL) -> Bool {
         let inbox = URL.documentsDirectory.appending(path: "Inbox").standardizedFileURL.path

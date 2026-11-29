@@ -65,6 +65,7 @@ public final class LibraryStore {
     @ObservationIgnored private let inspector: BookInspector
     @ObservationIgnored private var etags: [Book.ID: String] = [:]
     @ObservationIgnored private var downloads: [Book.ID: Task<Book, any Error>] = [:]
+    @ObservationIgnored let remoteCovers: RemoteCovers
 
     /// Folder listings run this many requests at once.
     private static let listingConcurrency = 6
@@ -73,6 +74,7 @@ public final class LibraryStore {
         self.cloud = cloud
         self.directory = directory
         self.inspector = inspector
+        remoteCovers = RemoteCovers(cloud: cloud, folder: directory.remoteCovers)
         let snapshot = directory.loadSnapshot()
         folders = snapshot.folders
         books = snapshot.books.map { directory.resolve($0) }
@@ -98,6 +100,7 @@ public final class LibraryStore {
         removed.forEach(deleteFiles(of:))
         books.removeAll { book in removed.contains { $0.id == book.id } }
         save()
+        pruneRemoteCovers()
     }
 
     /// Forgets the server: removes the library folders, their books and downloads.
@@ -230,6 +233,22 @@ public final class LibraryStore {
         books = result
         sortBooks()
         save()
+        pruneRemoteCovers()
+    }
+
+    // MARK: Covers
+
+    /// What to fetch a server cover for, while the book has no cover of its own (it isn't
+    /// downloaded, or its file has no cover). `nil` for local books and books with a cover.
+    func remoteCoverItem(for book: Book) -> CloudItem? {
+        guard book.source.provider == .nextcloud, book.coverURL == nil else { return nil }
+        return CloudItem(path: book.source.path, isFolder: false, fileID: book.nextcloudFileID, etag: etags[book.id])
+    }
+
+    private func pruneRemoteCovers() {
+        let items = books.compactMap(remoteCoverItem(for:))
+        let remoteCovers = remoteCovers
+        Task.detached(priority: .background) { await remoteCovers.prune(keeping: items) }
     }
 
     // MARK: Reading
