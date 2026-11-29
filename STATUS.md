@@ -63,6 +63,10 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 
 **Status:** Not started. Need Moon+ sample files from owner.
 
+### CloudClient
+- Nextcloud app passwords are saved as synchronizable iCloud Keychain items. Existing device-only items still load and can be removed.
+- Cross-device setup and device verification are pending.
+
 ## Phase 3: Progress UX
 
 **Status:** Not started.
