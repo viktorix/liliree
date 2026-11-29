@@ -7,8 +7,10 @@ import SwiftUI
 @main
 struct LilireeApp: App {
     @State private var library: LibraryStore
+    @State private var accounts = AccountStore()
     @State private var readerSettings = ReaderSettings()
     private let sync: any ProgressSyncService
+    private let login: any CloudLoginService = MockCloudLoginService(approvalDelay: .seconds(3))
 
     init() {
         // Phase 1 UI runs against the Core mocks. Swap in CloudClient and SyncEngine here
@@ -24,7 +26,7 @@ struct LilireeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(library: library, readerSettings: readerSettings, sync: sync)
+            RootView(library: library, accounts: accounts, login: login, readerSettings: readerSettings, sync: sync)
         }
     }
 }
@@ -32,16 +34,19 @@ struct LilireeApp: App {
 /// Composition root: the library, the reader, settings, and files opened from other apps.
 struct RootView: View {
     let library: LibraryStore
+    let accounts: AccountStore
+    let login: any CloudLoginService
     let readerSettings: ReaderSettings
     let sync: any ProgressSyncService
 
     @State private var path: [Book] = []
     @State private var showingSettings = false
+    @State private var showingSignIn = false
     @State private var importError: String?
 
     var body: some View {
         NavigationStack(path: $path) {
-            LibraryView(store: library) { book in
+            LibraryView(store: library, signIn: accounts.account == nil ? { showingSignIn = true } : nil) { book in
                 path = [book]
             }
             .toolbar {
@@ -54,7 +59,10 @@ struct RootView: View {
             }
         }
         .sheet(isPresented: $showingSettings) {
-            SettingsView(library: library, readerSettings: readerSettings)
+            SettingsView(library: library, accounts: accounts, login: login, readerSettings: readerSettings)
+        }
+        .sheet(isPresented: $showingSignIn) {
+            SignInView(login: login) { accounts.signedIn($0) }
         }
         .onOpenURL(perform: open)
         .alert(
@@ -91,8 +99,11 @@ struct RootView: View {
     /// - `-LilireeOpenSample epub|pdf` opens a bundled sample book.
     /// - `-LilireeLibraryFolder /Books` adds a library folder (the mock server has `/Books`).
     /// - `-LilireeImportSample epub|pdf` imports a sample as if opened from another app.
+    /// - `-LilireeShowSignIn YES` / `-LilireeShowSettings YES` open those sheets.
     private func handleLaunchArguments() async {
         let defaults = UserDefaults.standard
+        showingSignIn = defaults.bool(forKey: "LilireeShowSignIn")
+        showingSettings = defaults.bool(forKey: "LilireeShowSettings")
         if let folder = defaults.string(forKey: "LilireeLibraryFolder") {
             await library.addFolder(folder)
         }
@@ -109,17 +120,32 @@ struct RootView: View {
 
 struct SettingsView: View {
     let library: LibraryStore
+    let accounts: AccountStore
+    let login: any CloudLoginService
     @Bindable var readerSettings: ReaderSettings
     @Environment(\.dismiss) private var dismiss
+    @State private var showingSignIn = false
+    @State private var confirmingSignOut = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Library") {
-                    NavigationLink {
-                        LibraryFoldersView(store: library)
-                    } label: {
-                        LabeledContent("Library Folders", value: library.folders.count, format: .number)
+                Section("Account") {
+                    if let account = accounts.account {
+                        LabeledContent("Server", value: account.serverURL.host() ?? account.serverURL.absoluteString)
+                        LabeledContent("User", value: account.loginName)
+                        Button("Sign Out", role: .destructive) { confirmingSignOut = true }
+                    } else {
+                        Button("Sign In…") { showingSignIn = true }
+                    }
+                }
+                if accounts.account != nil {
+                    Section("Library") {
+                        NavigationLink {
+                            LibraryFoldersView(store: library)
+                        } label: {
+                            LabeledContent("Library Folders", value: library.folders.count, format: .number)
+                        }
                     }
                 }
                 Section {
@@ -135,11 +161,27 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .sheet(isPresented: $showingSignIn) {
+                SignInView(login: login) { accounts.signedIn($0) }
+            }
+            .confirmationDialog("Sign Out?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
+                Button("Sign Out", role: .destructive, action: signOut)
+            } message: {
+                Text("Books from your server will be removed from this device. Books on This Device stay.")
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
         }
+    }
+
+    /// Removes the app password from the Keychain and the server's books from this device.
+    private func signOut() {
+        guard let account = accounts.account else { return }
+        library.removeServerLibrary()
+        accounts.signedOut()
+        Task { try? await login.signOut(account) }
     }
 }

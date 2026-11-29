@@ -7,6 +7,7 @@ import SwiftUI
 public struct LibraryView: View {
     private let store: LibraryStore
     private let onOpen: (Book) -> Void
+    private let signIn: (() -> Void)?
 
     @State private var searchText = ""
     @State private var choosingFolder = false
@@ -15,8 +16,10 @@ public struct LibraryView: View {
     @ScaledMetric(relativeTo: .body) private var minimumCoverWidth: CGFloat = 104
 
     /// `onOpen` receives the book once it's downloaded and ready to read.
-    public init(store: LibraryStore, onOpen: @escaping (Book) -> Void) {
+    /// Pass `signIn` while signed out: the empty library then offers to sign in.
+    public init(store: LibraryStore, signIn: (() -> Void)? = nil, onOpen: @escaping (Book) -> Void) {
         self.store = store
+        self.signIn = signIn
         self.onOpen = onOpen
     }
 
@@ -120,7 +123,16 @@ public struct LibraryView: View {
     @ViewBuilder
     private var emptyState: some View {
         if store.books.isEmpty && store.folderErrors.isEmpty {
-            if store.folders.isEmpty {
+            if let signIn {
+                ContentUnavailableView {
+                    Label(String(localized: "No Books", bundle: .module), systemImage: "books.vertical")
+                } description: {
+                    Text("Sign in to your Nextcloud server to see your books.", bundle: .module)
+                } actions: {
+                    Button(String(localized: "Sign In", bundle: .module), action: signIn)
+                        .buttonStyle(.borderedProminent)
+                }
+            } else if store.folders.isEmpty {
                 ContentUnavailableView {
                     Label(String(localized: "No Books", bundle: .module), systemImage: "books.vertical")
                 } description: {

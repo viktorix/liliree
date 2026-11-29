@@ -100,6 +100,17 @@ public final class LibraryStore {
         save()
     }
 
+    /// Forgets the server: removes the library folders, their books and downloads.
+    /// Books opened from other apps ("On this device") stay. Used when signing out.
+    public func removeServerLibrary() {
+        let removed = books.filter { $0.source.provider == .nextcloud }
+        removed.forEach(deleteFiles(of:))
+        books.removeAll { $0.source.provider == .nextcloud }
+        folders = []
+        folderErrors = [:]
+        save()
+    }
+
     /// Lists a folder's subfolders, for the folder picker.
     public func subfolders(of path: String) async throws -> [CloudItem] {
         try await cloud.listFolder(at: path)
