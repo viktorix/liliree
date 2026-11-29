@@ -33,7 +33,8 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Open from other apps: EPUB/PDF document types in `App/Info.plist`. Files are copied into the library as "On This Device", deduped by book key.
 - Settings: library folders, default reading mode.
 - Signing: copy `Local.xcconfig.example` to `Local.xcconfig` and set `DEVELOPMENT_TEAM` to build for a device.
-- To do: login screen (waiting for CloudClient), swap mocks for CloudClient/SyncEngine in `App/LilireeApp.swift`, test on a device.
+- Sign in: the empty library and Settings offer "Sign In". The account (server and login name, no password) is saved in `account.json`. Settings shows the account and "Sign Out", which removes the Keychain item, the library folders, and server books with their downloads. Books on This Device stay.
+- To do: swap mocks for CloudClient in `App/LilireeApp.swift`, test on a device against a live server.
 
 ### Core
 - `CloudFileService.fetchCover(for:maxPixelSize:)` (#8). The default implementation returns `nil`; `MockCloudFileService` returns sample covers.
@@ -43,6 +44,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Library cover grid: sections per library folder + "On This Device", search, pull to refresh, download on open with progress, context menu to remove download / delete local book.
 - Covers come from EPUB metadata or the first PDF page after download. Server books show a placeholder cover until downloaded.
 - Folder picker: E2EE folders shown but not choosable.
+- Sign-in sheet (`SignInView`/`SignInModel`): server address, then Login Flow v2 through `CloudLoginService` in `ASWebAuthenticationSession`. The sheet closes itself once the server approves. Closing it early cancels quietly, after 5 seconds' grace for an approval already on its way. Errors are in plain language (offline, no server at that address, timed out). `AccountStore` keeps the signed-in account.
 - The library cache is a JSON file (`LibraryUI/LibraryDirectory`), not SwiftData; `SPEC.md` section 3 says so. Easy to swap later.
 - Follow-up: covers without downloading ([#6](https://github.com/viktorix/liliree/issues/6): Core PR, then CloudClient, then LibraryUI).
 
