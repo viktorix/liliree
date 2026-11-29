@@ -14,6 +14,7 @@ Read `SPEC.md` first. It's the source of truth for scope, design rules, and arch
 
 - Work on a feature branch, never directly on `main`. Open small pull requests.
 - Commit with a DCO sign-off: `git commit -s`.
+- Open pull requests as drafts while you're still working. Mark them ready for review (`gh pr ready`) only when local builds and tests pass. CI doesn't run on drafts.
 - Build and test before opening a pull request. Use MobileBuildMCP to build, run the simulator, and take screenshots to check UI work.
 - Depend on `Core` protocols and mocks, not on other packages' implementations.
 - Follow the design rules in `SPEC.md` section 2. Apple Books is the reference. When in doubt, leave it out.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs every package's tests on an iOS simulator.
-# Usage: scripts/test-packages.sh [Package ...]   (default: all packages)
+# Runs package tests on an iOS simulator.
+# Usage: scripts/test-packages.sh [Package ...]   (no arguments: all packages)
 # Set SIMULATOR_ID to pick a simulator; otherwise the first available iPhone is used.
 set -euo pipefail
 
@@ -9,6 +9,14 @@ packages=("$@")
 if [ ${#packages[@]} -eq 0 ]; then
   packages=(Core CloudClient SyncEngine MoonImport LibraryUI ReaderUI)
 fi
+
+for package in "${packages[@]}"; do
+  if [ ! -f "$root/Packages/$package/Package.swift" ]; then
+    known=$(cd "$root/Packages" && ls -d -- */ | tr -d / | xargs)
+    echo "error: unknown package '$package'. Known packages: $known" >&2
+    exit 2
+  fi
+done
 
 sim="${SIMULATOR_ID:-$("$root/scripts/simulator-id.sh")}"
 echo "Using simulator $sim"

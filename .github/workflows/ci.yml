@@ -1,19 +1,67 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      packages: ${{ steps.detect.outputs.packages }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: List changed files
+        id: detect
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git diff --name-only "$BASE_SHA...$HEAD_SHA" > changed.txt
+          echo "Changed files:"
+          sed 's/^/  /' changed.txt
+
+          # Drop docs-only files.
+          grep -vE '(\.md$|^LICENSE$|^COPYING\.iOS$|(^|/)\.gitignore$|^Local\.xcconfig\.example$)' changed.txt > code.txt || true
+
+          code=false
+          [ -s code.txt ] && code=true
+
+          all=$(for f in Packages/*/Package.swift; do basename "$(dirname "$f")"; done | tr '\n' ' ')
+          if grep -qE '^(Packages/Core/|Liliree\.xcodeproj/|\.github/workflows/|scripts/)|(^|/)Package\.resolved$' code.txt; then
+            packages=$all
+          else
+            packages=""
+            for name in $all; do
+              if grep -q "^Packages/$name/" code.txt; then
+                packages="$packages$name "
+              fi
+            done
+          fi
+          packages=$(echo "$packages" | xargs)
+
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "code=$code"
+          echo "packages=${packages:-(none)}"
+
   build-and-test:
     name: Build app and test packages
+    needs: changes
+    if: github.event.pull_request.draft == false && needs.changes.outputs.code == 'true'
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -46,4 +94,10 @@ jobs:
             -quiet
 
       - name: Test packages
-        run: scripts/test-packages.sh
+        if: needs.changes.outputs.packages != ''
+        env:
+          PACKAGES: ${{ needs.changes.outputs.packages }}
+        run: |
+          # PACKAGES is a space-separated list; split it into arguments.
+          # shellcheck disable=SC2086
+          scripts/test-packages.sh $PACKAGES
