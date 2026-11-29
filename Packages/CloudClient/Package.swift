@@ -27,7 +27,8 @@ let package = Package(
                 "CloudClient",
                 .product(name: "Core", package: "Core"),
                 .product(name: "NextcloudKit", package: "NextcloudKit"),
-            ]
+            ],
+            resources: [.copy("Fixtures")]
         ),
     ]
 )

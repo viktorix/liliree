@@ -113,7 +113,7 @@ import Testing
 }
 
 // The standalone Swift package runner has no Keychain entitlement.
-private struct TestCredentialStore: NextcloudCredentialStore {
+struct TestCredentialStore: NextcloudCredentialStore {
     private let accounts = OSAllocatedUnfairLock(initialState: [CloudAccount: NextcloudCredential]())
 
     func load(_ account: CloudAccount) -> NextcloudCredential? {
