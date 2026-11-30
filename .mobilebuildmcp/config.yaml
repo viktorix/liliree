@@ -1,0 +1,7 @@
+schemaVersion: 1
+# session-management and simulator are what loads by default; list them so
+# adding ui-automation doesn't turn anything off.
+enabledWorkflows:
+  - session-management
+  - simulator
+  - ui-automation
