@@ -48,6 +48,39 @@ import Testing
         #expect(!preferences.canDecreaseFontSize)
     }
 
+    @Test func oneFontSizeStepChangesSizeByExactlyOneStep() {
+        var preferences = ReaderPreferences()
+        preferences.adjustFontSize(by: 1)
+        #expect(preferences.fontSize == 1.1)
+        preferences.adjustFontSize(by: -1)
+        #expect(preferences.fontSize == 1.0)
+
+        // Every size on the grid moves by exactly one step, with no floating-point drift.
+        let lower = Int((ReaderPreferences.fontSizeRange.lowerBound * 10).rounded())
+        let upper = Int((ReaderPreferences.fontSizeRange.upperBound * 10).rounded())
+        for tenths in lower ..< upper {
+            preferences.fontSize = Double(tenths) / 10
+            #expect(preferences.canIncreaseFontSize)
+            preferences.adjustFontSize(by: 1)
+            #expect(preferences.fontSize == Double(tenths + 1) / 10)
+        }
+    }
+
+    @Test func fontSizeLimitsHold() {
+        var preferences = ReaderPreferences()
+        preferences.fontSize = ReaderPreferences.fontSizeRange.upperBound
+        #expect(!preferences.canIncreaseFontSize)
+        #expect(preferences.canDecreaseFontSize)
+        preferences.adjustFontSize(by: 1)
+        #expect(preferences.fontSize == ReaderPreferences.fontSizeRange.upperBound)
+
+        preferences.fontSize = ReaderPreferences.fontSizeRange.lowerBound
+        #expect(!preferences.canDecreaseFontSize)
+        #expect(preferences.canIncreaseFontSize)
+        preferences.adjustFontSize(by: -1)
+        #expect(preferences.fontSize == ReaderPreferences.fontSizeRange.lowerBound)
+    }
+
     @Test func settingsPersistInUserDefaults() throws {
         let defaults = try #require(UserDefaults(suiteName: "ReaderPreferencesTests-\(UUID().uuidString)"))
         let settings = ReaderSettings(defaults: defaults)

@@ -50,33 +50,39 @@ struct ReaderSettingsSheet: View {
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
     }
 
+    private var fontSizePercent: String {
+        settings.preferences.fontSize.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    /// nil at the upper limit, which disables the Stepper's "+" half.
+    private var increaseFontSize: (() -> Void)? {
+        guard settings.preferences.canIncreaseFontSize else { return nil }
+        return { settings.preferences.adjustFontSize(by: 1) }
+    }
+
+    /// nil at the lower limit, which disables the Stepper's "−" half.
+    private var decreaseFontSize: (() -> Void)? {
+        guard settings.preferences.canDecreaseFontSize else { return nil }
+        return { settings.preferences.adjustFontSize(by: -1) }
+    }
+
     @ViewBuilder
     private var typography: some View {
         Section {
-            HStack {
-                Text("Text Size", bundle: .module)
-                Spacer()
-                ControlGroup {
-                    Button {
-                        settings.preferences.adjustFontSize(by: -1)
-                    } label: {
-                        Image(systemName: "textformat.size.smaller")
-                    }
-                    .disabled(!settings.preferences.canDecreaseFontSize)
-                    .accessibilityLabel(Text("Smaller Text", bundle: .module))
-
-                    Button {
-                        settings.preferences.adjustFontSize(by: 1)
-                    } label: {
-                        Image(systemName: "textformat.size.larger")
-                    }
-                    .disabled(!settings.preferences.canIncreaseFontSize)
-                    .accessibilityLabel(Text("Larger Text", bundle: .module))
+            // A Stepper, not two buttons in a row: a Form row fires every button in it on one tap,
+            // so "smaller" and "larger" cancelled out (#20).
+            // Not bound to fontSize directly, so adjustFontSize keeps the value on the 0.1 grid.
+            Stepper(onIncrement: increaseFontSize, onDecrement: decreaseFontSize) {
+                HStack {
+                    Text("Text Size", bundle: .module)
+                    Spacer()
+                    Text(fontSizePercent)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
-                .fixedSize()
             }
-            .accessibilityElement(children: .contain)
-            .accessibilityValue(settings.preferences.fontSize.formatted(.percent.precision(.fractionLength(0))))
+            .accessibilityLabel(Text("Text Size", bundle: .module))
+            .accessibilityValue(fontSizePercent)
 
             Picker(String(localized: "Font", bundle: .module), selection: $settings.preferences.font) {
                 ForEach(ReaderPreferences.Font.allCases) { font in
