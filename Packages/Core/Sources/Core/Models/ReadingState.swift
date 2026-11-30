@@ -5,6 +5,7 @@ public enum ReadingMode: String, Codable, Sendable, CaseIterable {
     case scroll
 }
 
+/// A saved reading position, with optional attribution to a Liliree device.
 public struct ReadingProgress: Hashable, Codable, Sendable {
     public var bookKey: BookKey
     public var locator: BookLocator
@@ -15,14 +16,17 @@ public struct ReadingProgress: Hashable, Codable, Sendable {
     public var updatedAt: Date
     /// Human-readable name of the device that wrote this, e.g. "Viktor's iPad".
     public var deviceName: String
+    /// Missing in legacy files and when the position was imported from another reader.
+    public var deviceID: String?
 
-    public init(bookKey: BookKey, locator: BookLocator, percent: Double, positionIndex: Int? = nil, updatedAt: Date, deviceName: String) {
+    public init(bookKey: BookKey, locator: BookLocator, percent: Double, positionIndex: Int? = nil, updatedAt: Date, deviceName: String, deviceID: String? = nil) {
         self.bookKey = bookKey
         self.locator = locator
         self.percent = percent
         self.positionIndex = positionIndex
         self.updatedAt = updatedAt
         self.deviceName = deviceName
+        self.deviceID = deviceID
     }
 
     /// Last write wins, by timestamp.
