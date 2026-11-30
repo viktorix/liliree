@@ -45,11 +45,12 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 ### LibraryUI
 - Built against Core mocks.
 - Library cover grid: sections per library folder + "On This Device", search, pull to refresh, download on open with progress, context menu to remove download / delete local book.
-- Covers come from EPUB metadata or the first PDF page after download. Server books show a placeholder cover until downloaded.
+- Covers come from EPUB metadata or the first PDF page after download. Before that, server books load a cover lazily through `fetchCover` as their cell appears (#6). Covers are cached on disk in `RemoteCovers/` (excluded from backup), keyed by file ID (or path) plus etag, so a changed file gets a new cover. "No cover" is cached too. At most 4 fetches run at once; a fetch is cancelled when its cell scrolls off-screen. Offline keeps the placeholder and pauses fetches for 30 seconds.
+- Debug launch arguments `-LilireeUseMocks YES -LilireeMockBooks 1500 -LilireeMockLatency 0.3` fill the mock server for checking the grid with a large library.
 - Folder picker: E2EE folders shown but not choosable.
 - Sign-in sheet (`SignInView`/`SignInModel`): server address, then Login Flow v2 through `CloudLoginService` in `ASWebAuthenticationSession`. The sheet closes itself once the server approves. Closing it early cancels quietly, after 5 seconds' grace for an approval already on its way. Errors are in plain language (offline, no server at that address, timed out). `AccountStore` keeps the signed-in account.
 - The library cache is a JSON file (`LibraryUI/LibraryDirectory`), not SwiftData; `SPEC.md` section 3 says so. Easy to swap later.
-- Follow-up: covers without downloading ([#6](https://github.com/viktorix/liliree/issues/6): Core PR, then CloudClient, then LibraryUI).
+- To do: check scrolling with a 1,000+ book library and covers on a device against a live server.
 
 ### ReaderUI
 - Built against Core mocks.

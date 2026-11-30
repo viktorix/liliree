@@ -35,7 +35,10 @@ struct LilireeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(library: library, accounts: accounts, login: login, readerSettings: readerSettings, sync: sync)
+            RootView(
+                library: library, accounts: accounts, login: login,
+                readerSettings: readerSettings, sync: sync, mockCloud: backend.mockCloud
+            )
                 .onChange(of: accounts.account) { _, account in
                     // Signed in or out: the library talks to the new account (or none).
                     library = Self.makeLibrary(cloud: backend.cloud(for: account))
@@ -58,6 +61,10 @@ enum Backend {
     case nextcloud
     /// The Core mocks (DEBUG only).
     case mock(MockCloudFileService)
+
+    var mockCloud: MockCloudFileService? {
+        if case let .mock(cloud) = self { cloud } else { nil }
+    }
 
     var login: any CloudLoginService {
         switch self {
@@ -93,6 +100,7 @@ struct RootView: View {
     let login: any CloudLoginService
     let readerSettings: ReaderSettings
     let sync: any ProgressSyncService
+    let mockCloud: MockCloudFileService?
 
     @State private var path: [Book] = []
     @State private var showingSettings = false
@@ -155,10 +163,28 @@ struct RootView: View {
     /// - `-LilireeLibraryFolder /Books` adds a library folder (the mock server has `/Books`).
     /// - `-LilireeImportSample epub|pdf` imports a sample as if opened from another app.
     /// - `-LilireeShowSignIn YES` / `-LilireeShowSettings YES` open those sheets.
+    /// - With `-LilireeUseMocks YES`: `-LilireeMockBooks 1500` adds that many books with covers to the mock server's
+    ///   `/Books`, and `-LilireeMockLatency 0.3` delays every mock call (seconds), to check
+    ///   that the grid stays smooth while covers load.
     private func handleLaunchArguments() async {
         let defaults = UserDefaults.standard
         showingSignIn = defaults.bool(forKey: "LilireeShowSignIn")
         showingSettings = defaults.bool(forKey: "LilireeShowSettings")
+        if let mockCloud {
+            let latency = defaults.double(forKey: "LilireeMockLatency")
+            if latency > 0 { await mockCloud.setLatency(.milliseconds(Int(latency * 1000))) }
+            let count = defaults.integer(forKey: "LilireeMockBooks")
+            for index in 0..<count {
+                let path = String(format: "/Books/Generated/Book %04d.epub", index + 1)
+                await mockCloud.addFile(path, data: Data("Book \(index)".utf8))
+                await mockCloud.setCover(index.isMultiple(of: 2) ? SampleBooks.epubCoverPNG : SampleBooks.pdfCoverPNG, for: path)
+            }
+            if count > 0 {
+                // The library's launch refresh may already be running without these books.
+                while library.isRefreshing { try? await Task.sleep(for: .milliseconds(100)) }
+                await library.refresh()
+            }
+        }
         if let folder = defaults.string(forKey: "LilireeLibraryFolder") {
             await library.addFolder(folder)
         }

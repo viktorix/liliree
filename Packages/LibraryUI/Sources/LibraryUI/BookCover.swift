@@ -4,11 +4,21 @@ import SwiftUI
 import UIKit
 
 /// A book's cover at its own aspect ratio, bottom-aligned in a 2:3 slot so rows line up.
-/// Books without a cover (not downloaded yet, or no cover in the file) get a plain placeholder.
+///
+/// The cover comes from the book's file once it's downloaded. Until then, server books ask
+/// `RemoteCovers` for one as the cell appears; the request is cancelled if the cell scrolls
+/// off-screen first. Books without a cover (or while offline) get a plain placeholder.
 struct BookCover: View {
     let book: Book
+    /// Where to fetch a cover from the server, when the book has none of its own.
+    var remote: (covers: RemoteCovers, item: CloudItem)?
 
     @State private var image: UIImage?
+
+    private struct Source: Equatable {
+        var fileCover: URL?
+        var remoteItem: CloudItem?
+    }
 
     var body: some View {
         Color.clear
@@ -24,10 +34,18 @@ struct BookCover: View {
                     Placeholder(book: book)
                 }
             }
-            .task(id: book.coverURL) {
-                image = nil
-                guard let url = book.coverURL else { return }
-                image = await CoverCache.shared.image(at: url)
+            .task(id: Source(fileCover: book.coverURL, remoteItem: remote?.item)) {
+                // Keep the current image until its replacement is ready, so a cover read from
+                // the downloaded file swaps in without flashing the placeholder.
+                var url = book.coverURL
+                if url == nil, let remote { url = await remote.covers.cover(for: remote.item) }
+                guard !Task.isCancelled else { return }
+                guard let url else {
+                    image = nil
+                    return
+                }
+                let loaded = await CoverCache.shared.image(at: url)
+                if !Task.isCancelled { image = loaded }
             }
     }
 }

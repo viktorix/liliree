@@ -33,7 +33,11 @@ public struct LibraryView: View {
                 ForEach(sections) { section in
                     Section {
                         ForEach(section.books) { book in
-                            BookCell(book: book, downloadProgress: store.downloadProgress[book.id]) {
+                            BookCell(
+                                book: book,
+                                remoteCover: store.remoteCoverItem(for: book).map { (store.remoteCovers, $0) },
+                                downloadProgress: store.downloadProgress[book.id]
+                            ) {
                                 open(book)
                             }
                             .contextMenu { contextMenu(for: book) }
@@ -207,13 +211,14 @@ private struct SectionHeader: View {
 /// One book in the grid: cover, title, and whether it's downloaded.
 struct BookCell: View {
     let book: Book
+    var remoteCover: (covers: RemoteCovers, item: CloudItem)?
     let downloadProgress: Double?
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
-                BookCover(book: book)
+                BookCover(book: book, remote: remoteCover)
                     .overlay {
                         if let downloadProgress {
                             DownloadOverlay(progress: downloadProgress)
