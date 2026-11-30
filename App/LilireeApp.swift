@@ -1,3 +1,4 @@
+import CloudClient
 import Core
 import CoreMocks
 import LibraryUI
@@ -6,29 +7,83 @@ import SwiftUI
 
 @main
 struct LilireeApp: App {
+    @State private var accounts: AccountStore
     @State private var library: LibraryStore
-    @State private var accounts = AccountStore()
     @State private var readerSettings = ReaderSettings()
-    private let sync: any ProgressSyncService
-    private let login: any CloudLoginService = MockCloudLoginService(approvalDelay: .seconds(3))
+    private let backend: Backend
+    private let login: any CloudLoginService
+    /// SyncEngine isn't built yet: progress is saved on this device only, as before.
+    private let sync: any ProgressSyncService = MockProgressSyncService()
 
     init() {
-        // Phase 1 UI runs against the Core mocks. Swap in CloudClient and SyncEngine here
-        // once they land.
-        let cloud = MockCloudFileService()
-        sync = MockProgressSyncService()
-        _library = State(initialValue: LibraryStore(cloud: cloud) { url, _ in
-            await PublicationInspector().inspect(fileAt: url).map {
-                BookDetails(title: $0.title, author: $0.author, epubIdentifier: $0.identifier, coverImageData: $0.coverJPEG)
-            }
-        })
+        #if DEBUG
+        // `-LilireeUseMocks YES` runs against the Core mocks, for screenshots and automation.
+        backend = UserDefaults.standard.bool(forKey: "LilireeUseMocks") ? .mock(MockCloudFileService()) : .nextcloud
+        #else
+        backend = .nextcloud
+        #endif
+        login = backend.login
+        let accounts = AccountStore()
+        let library = Self.makeLibrary(cloud: backend.cloud(for: accounts.account))
+        if accounts.account == nil, case .nextcloud = backend {
+            // Server books left from an earlier sign-in (or the mock era) can't be reached.
+            library.removeServerLibrary()
+        }
+        _accounts = State(initialValue: accounts)
+        _library = State(initialValue: library)
     }
 
     var body: some Scene {
         WindowGroup {
             RootView(library: library, accounts: accounts, login: login, readerSettings: readerSettings, sync: sync)
+                .onChange(of: accounts.account) { _, account in
+                    // Signed in or out: the library talks to the new account (or none).
+                    library = Self.makeLibrary(cloud: backend.cloud(for: account))
+                }
         }
     }
+
+    private static func makeLibrary(cloud: any CloudFileService) -> LibraryStore {
+        LibraryStore(cloud: cloud) { url, _ in
+            await PublicationInspector().inspect(fileAt: url).map {
+                BookDetails(title: $0.title, author: $0.author, epubIdentifier: $0.identifier, coverImageData: $0.coverJPEG)
+            }
+        }
+    }
+}
+
+/// Where the app's storage services come from.
+enum Backend {
+    /// CloudClient: Nextcloud via NextcloudKit, app password in the Keychain.
+    case nextcloud
+    /// The Core mocks (DEBUG only).
+    case mock(MockCloudFileService)
+
+    var login: any CloudLoginService {
+        switch self {
+        case .nextcloud: NextcloudLoginService()
+        case .mock: MockCloudLoginService(approvalDelay: .seconds(3))
+        }
+    }
+
+    func cloud(for account: CloudAccount?) -> any CloudFileService {
+        switch self {
+        case let .mock(cloud):
+            return cloud
+        case .nextcloud:
+            guard let account, let client = try? CloudClient(account: account) else { return SignedOutFileService() }
+            return client
+        }
+    }
+}
+
+/// Storage while signed out. There are no library folders then, so this is rarely called.
+struct SignedOutFileService: CloudFileService {
+    func listFolder(at path: String) async throws -> [CloudItem] { throw CloudError.unauthorized }
+    func download(_ path: String, to destination: URL, progress: (@Sendable (Double) -> Void)?) async throws { throw CloudError.unauthorized }
+    func readFile(at path: String) async throws -> Data { throw CloudError.unauthorized }
+    func writeFile(_ data: Data, to path: String) async throws { throw CloudError.unauthorized }
+    func deleteItem(at path: String) async throws { throw CloudError.unauthorized }
 }
 
 /// Composition root: the library, the reader, settings, and files opened from other apps.
