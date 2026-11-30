@@ -58,6 +58,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - "Aa" sheet: theme (Auto/Light/Dark), font (System, New York, Georgia, Iowan), text size, line spacing, margins, per-book reading mode stored in `MetadataOverride`.
 - Text size is a `Stepper` ("Text Size, 110%"), disabled at 70% and 250%. The two buttons it replaces both fired on one tap in the `Form` and cancelled out ([#20](https://github.com/viktorix/liliree/issues/20)). To do: check on an iPhone that one tap changes the size once. UI automation is off in MobileBuildMCP, so the simulator tap check wasn't run.
 - Reopens at last position and saves progress on every page turn through `ProgressSyncService`.
+- VoiceOver page turns ([#25](https://github.com/viktorix/liliree/issues/25)): Readium 3.11.1 shows EPUBs in scroll mode while VoiceOver runs, and its own handler moved a whole chapter per three-finger swipe. A three-finger swipe now moves one screen, and at a chapter's edge it goes into the next or previous chapter. VoiceOver says "Page X of Y" and plays the boundary sound at the start and end of the book. PDFs turn one page, and read all continues onto the next page. While VoiceOver runs, the reader controls stay on screen. Nothing changes with VoiceOver off. To do: test on an iPhone with VoiceOver, because the simulator can't run it.
 - Follow-up: PDF cut off on the iPhone Duo simulator ([#5](https://github.com/viktorix/liliree/issues/5), low priority).
 
 ### CloudClient
