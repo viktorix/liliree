@@ -1,0 +1,68 @@
+name: Set up build
+description: >
+  Pins Xcode, prints the toolchain, computes the DerivedData cache keys and restores DerivedData.
+  Shared by ci.yml (restore only) and warm-cache.yml (restore, build, save).
+
+outputs:
+  prefix:
+    description: Cache key prefix for this OS and Xcode version.
+    value: ${{ steps.keys.outputs.prefix }}
+  deps:
+    description: Prefix plus the dependency hash.
+    value: ${{ steps.keys.outputs.deps }}
+  key:
+    description: Full cache key for this commit. warm-cache.yml saves under it.
+    value: ${{ steps.keys.outputs.key }}
+  cache-hit:
+    description: "'true' when DerivedData was restored from the exact key."
+    value: ${{ steps.restore.outputs.cache-hit }}
+  matched-key:
+    description: The key DerivedData was restored from, or empty when nothing matched.
+    value: ${{ steps.restore.outputs.cache-matched-key }}
+
+runs:
+  using: composite
+  steps:
+    # Pinned to the exact version the macos-26 image provides. The DerivedData cache key
+    # includes it, so bump it deliberately: a new Xcode starts from a cold cache.
+    - id: xcode
+      uses: maxim-lobanov/setup-xcode@v1
+      with:
+        xcode-version: "26.6"
+
+    - name: Show toolchain
+      shell: bash
+      run: xcodebuild -version && swift --version
+
+    - id: keys
+      name: Compute cache keys
+      shell: bash
+      env:
+        XCODE_VERSION: ${{ steps.xcode.outputs.version }}
+        DEPS_HASH: ${{ hashFiles('Liliree.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/*/Package.swift') }}
+        SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        prefix="deriveddata-${RUNNER_OS}-xcode${XCODE_VERSION}-"
+        deps="${prefix}${DEPS_HASH}-"
+        key="${deps}${SHA}"
+        {
+          echo "prefix=$prefix"
+          echo "deps=$deps"
+          echo "key=$key"
+        } >> "$GITHUB_OUTPUT"
+        echo "key=$key"
+
+    # The path list must match the save step in warm-cache.yml exactly.
+    - id: restore
+      name: Restore DerivedData
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ${{ runner.temp }}/DerivedData
+          !${{ runner.temp }}/DerivedData/Logs
+          !${{ runner.temp }}/DerivedData/ModuleCache.noindex
+        key: ${{ steps.keys.outputs.key }}
+        restore-keys: |
+          ${{ steps.keys.outputs.deps }}
+          ${{ steps.keys.outputs.prefix }}
