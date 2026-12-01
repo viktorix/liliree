@@ -101,21 +101,42 @@ func syncJSONRejectsEncryptedFolderAndAncestors(encryptedPath: String) async thr
     #expect(await storage.folderChecks == ["/.liliree", "/.liliree/progress", "/.liliree/markers"])
 }
 
-@Test func missingSyncFileClearsAllFolderChecks() async throws {
+@Test func missingSyncFileKeepsFolderChecks() async throws {
     let storage = SyncFolderStorage()
     let cloud = try cachedSyncFolderClient(storage)
+    let missingProgress = "/.liliree/progress/a.json"
+    let existingProgress = "/.liliree/progress/b.json"
+    let missingMarker = "/.liliree/markers/c.json"
+    await storage.markFileMissing(missingProgress)
+    await storage.markFileMissing(missingMarker)
+
+    await #expect(throws: CloudError.notFound(path: missingProgress)) {
+        try await cloud.readFile(at: missingProgress)
+    }
+    #expect(await storage.folderChecks == ["/.liliree", "/.liliree/progress"])
+
+    _ = try await cloud.readFile(at: existingProgress)
+    #expect(await storage.folderChecks == ["/.liliree", "/.liliree/progress"])
+
+    await #expect(throws: CloudError.notFound(path: missingMarker)) {
+        try await cloud.readFile(at: missingMarker)
+    }
+    #expect(await storage.folderChecks == ["/.liliree", "/.liliree/progress", "/.liliree/markers"])
+}
+
+@Test func missingFolderClearsAllFolderChecks() async throws {
+    let markers = "/.liliree/markers"
+    let storage = SyncFolderStorage(missingFolders: [markers])
+    let cloud = try cachedSyncFolderClient(storage)
     let progress = "/.liliree/progress/book.json"
-    let marker = "/.liliree/markers/book.json"
 
     _ = try await cloud.readFile(at: progress)
-    _ = try await cloud.readFile(at: marker)
-    await storage.markFileMissing(progress)
-    await #expect(throws: CloudError.notFound(path: progress)) { try await cloud.readFile(at: progress) }
-    #expect(await storage.folderChecks == ["/.liliree", "/.liliree/progress", "/.liliree/markers"])
-
-    _ = try await cloud.readFile(at: marker)
+    await #expect(throws: CloudError.notFound(path: markers)) {
+        try await cloud.readFile(at: markers + "/book.json")
+    }
+    _ = try await cloud.readFile(at: progress)
     #expect(await storage.folderChecks == [
-        "/.liliree", "/.liliree/progress", "/.liliree/markers", "/.liliree", "/.liliree/markers",
+        "/.liliree", "/.liliree/progress", markers, "/.liliree", "/.liliree/progress",
     ])
 }
 
@@ -151,18 +172,55 @@ func syncJSONRejectsEncryptedFolderAndAncestors(encryptedPath: String) async thr
     #expect(await storage.fileWrites == [progressFolder + "/first.json", progressFolder + "/second.json"])
 }
 
+@Test(arguments: [404, 409])
+func writeRecreatesFolderDeletedAfterCaching(statusCode: Int) async throws {
+    let progress = "/.liliree/progress"
+    let path = progress + "/book.json"
+    let storage = SyncFolderStorage(missingParentStatus: statusCode)
+    let cloud = try cachedSyncFolderClient(storage)
+
+    _ = try await cloud.readFile(at: path)
+    await storage.removeFolder(progress)
+    await #expect(throws: CloudError.notFound(path: path)) { try await cloud.readFile(at: path) }
+    #expect(await storage.folderChecks == ["/.liliree", progress])
+
+    try await cloud.writeFile(Data("{}".utf8), to: path)
+    #expect(await storage.folderChecks == ["/.liliree", progress, "/.liliree", progress])
+    #expect(await storage.createdFolders == [progress])
+    #expect(await storage.fileWrites == [path, path])
+}
+
+@Test func writeRetriesOnlyOnce() async throws {
+    let progress = "/.liliree/progress"
+    let path = progress + "/book.json"
+    let storage = SyncFolderStorage(forcedWriteStatus: 409)
+    let cloud = try cachedSyncFolderClient(storage)
+
+    await #expect(throws: CloudError.server(statusCode: 409)) {
+        try await cloud.writeFile(Data("{}".utf8), to: path)
+    }
+    #expect(await storage.fileWrites == [path, path])
+    #expect(await storage.folderChecks == ["/.liliree", progress, "/.liliree", progress])
+    _ = try await cloud.readFile(at: path)
+    #expect(await storage.folderChecks == ["/.liliree", progress, "/.liliree", progress, "/.liliree", progress])
+}
+
 private actor SyncFolderStorage {
     private var missingFolders: Set<String>
     private var missingFiles: Set<String> = []
     private var encryptedFolder: String?
+    private let missingParentStatus: Int
+    private let forcedWriteStatus: Int?
 
     private(set) var folderChecks: [String] = []
     private(set) var createdFolders: [String] = []
     private(set) var fileReads: [String] = []
     private(set) var fileWrites: [String] = []
 
-    init(missingFolders: Set<String> = []) {
+    init(missingFolders: Set<String> = [], missingParentStatus: Int = 409, forcedWriteStatus: Int? = nil) {
         self.missingFolders = missingFolders
+        self.missingParentStatus = missingParentStatus
+        self.forcedWriteStatus = forcedWriteStatus
     }
 
     func folderItems(_ folder: DAVPath) -> [CloudItem] {
@@ -175,21 +233,30 @@ private actor SyncFolderStorage {
         missingFiles.insert(path)
     }
 
+    func removeFolder(_ folder: String) {
+        missingFolders.insert(folder)
+    }
+
     func encryptFolder(_ folder: String) {
         encryptedFolder = folder
     }
 
     func read(_ path: DAVPath) throws -> Data {
         fileReads.append(path.value)
-        if missingFiles.contains(path.value) { throw CloudError.notFound(path: path.value) }
+        if missingFiles.contains(path.value) || missingFolders.contains(path.parent.value) {
+            throw CloudError.notFound(path: path.value)
+        }
         if let encryptedFolder, path.value.hasPrefix(encryptedFolder + "/") {
             throw CloudError.endToEndEncrypted(path: encryptedFolder)
         }
         return Data("{}".utf8)
     }
 
-    func write(_ path: DAVPath) {
+    func write(_ path: DAVPath) -> NKError {
         fileWrites.append(path.value)
+        if let forcedWriteStatus { return NKError(errorCode: forcedWriteStatus) }
+        if missingFolders.contains(path.parent.value) { return NKError(errorCode: missingParentStatus) }
+        return .success
     }
 
     func createFolder(_ folder: DAVPath) {
