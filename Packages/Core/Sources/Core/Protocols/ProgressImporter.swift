@@ -1,12 +1,12 @@
 import Foundation
 
-/// Reading progress read from another app (Moon+ Reader), before it's matched to a book.
+/// Reading progress from another app, before it is matched to a book.
 public struct ImportedProgress: Hashable, Sendable, Identifiable {
-    /// File name of the book in the other app. Moon+ matches by file name.
+    /// File name of the book as recorded in the source app.
     public var fileName: String
     /// Progress through the whole book, 0...1.
     public var percent: Double
-    /// A locator, when the source has enough detail to build one. Otherwise use `percent`.
+    /// A locator, when the source has enough detail. Otherwise apply stores an unresolved total-progression locator.
     public var locator: BookLocator?
     public var updatedAt: Date?
 
@@ -22,6 +22,7 @@ public struct ImportedProgress: Hashable, Sendable, Identifiable {
 
 /// What an import would do. Shown to the user before applying.
 public struct ImportPreview: Sendable {
+    /// A file matched to one local book, with its conflict state at preview time.
     public struct Match: Sendable, Identifiable {
         public var book: Book
         public var imported: ImportedProgress
@@ -37,12 +38,93 @@ public struct ImportPreview: Sendable {
         public var id: UUID { book.id }
     }
 
+    /// Display name of the app that supplied the imported progress.
+    public let sourceName: String
     public var matches: [Match]
     public var unmatched: [ImportedProgress]
 
-    public init(matches: [Match], unmatched: [ImportedProgress]) {
+    public init(sourceName: String, matches: [Match], unmatched: [ImportedProgress]) {
+        self.sourceName = sourceName
         self.matches = matches
         self.unmatched = unmatched
+    }
+}
+
+/// One selected preview entry and its explicit permission to overwrite newer local progress.
+public struct ImportSelection: Sendable {
+    public let match: ImportPreview.Match
+    /// The display name from the import preview.
+    public let sourceName: String
+    public let overwriteNewerLocal: Bool
+
+    public init(match: ImportPreview.Match, sourceName: String, overwriteNewerLocal: Bool = false) {
+        self.match = match
+        self.sourceName = sourceName
+        self.overwriteNewerLocal = overwriteNewerLocal
+    }
+
+    /// Builds a write attributed to the applying device ID and the import source name.
+    /// Pass the latest known remote position so the new timestamp wins even under clock skew.
+    public func progressForApply(
+        device: DeviceIdentity,
+        local: ReadingProgress?,
+        remote: ReadingProgress? = nil,
+        at applyTime: Date = .now
+    ) throws -> ReadingProgress? {
+        let imported = match.imported
+        let localIsNewer = local.map { current in imported.updatedAt.map { current.updatedAt > $0 } ?? true } ?? false
+        if !overwriteNewerLocal && (match.localIsNewer || localIsNewer) { return nil }
+
+        guard let bookKey = match.book.key else { throw ProgressImportError.missingBookKey }
+        guard (0 ... 1).contains(imported.percent) else { throw ProgressImportError.invalidProgress }
+        let updatedAt = [local?.updatedAt, remote?.updatedAt].compactMap { $0 }.reduce(applyTime) { timestamp, previous in
+            // Leave room for codecs whose timestamps are rounded to whole seconds.
+            max(timestamp, previous.addingTimeInterval(1))
+        }
+        let locator = imported.locator ?? BookLocator(totalProgression: imported.percent)
+        return ReadingProgress(
+            bookKey: bookKey,
+            locator: locator,
+            percent: imported.percent,
+            positionIndex: locator.locations.position,
+            updatedAt: updatedAt,
+            deviceName: sourceName,
+            deviceID: device.id
+        )
+    }
+}
+
+/// A failure applying an individual import entry.
+public enum ProgressImportError: Equatable, Sendable, LocalizedError {
+    case missingBookKey
+    case invalidProgress
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingBookKey:
+            String(localized: "Download this book before importing its reading position.", bundle: .module)
+        case .invalidProgress:
+            String(localized: "This book's imported reading position is invalid.", bundle: .module)
+        }
+    }
+}
+
+/// The outcome for one selected preview entry, in the same order as the input selections.
+public struct ImportApplyResult: Equatable, Sendable, Identifiable {
+    /// A skipped entry had newer local progress without explicit permission to overwrite.
+    public enum Outcome: Equatable, Sendable {
+        case applied
+        case skipped
+        case failed(message: String)
+    }
+
+    public let bookID: UUID
+    public let outcome: Outcome
+    public var id: UUID { bookID }
+
+    public init(bookID: UUID, outcome: Outcome) {
+        self.bookID = bookID
+        self.outcome = outcome
     }
 }
 
@@ -58,4 +140,8 @@ public protocol ProgressImporter: Sendable {
         library: [Book],
         localProgress: [BookKey: ReadingProgress]
     ) async throws -> ImportPreview
+
+    /// Applies the selected entries through the sync service, preserving any newer local progress
+    /// unless explicitly approved for that entry. Unselected entries are omitted.
+    func apply(_ selections: [ImportSelection]) async -> [ImportApplyResult]
 }

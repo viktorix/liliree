@@ -5,6 +5,7 @@ import Foundation
 ///
 /// `Core` doesn't depend on Readium. This type encodes to the same JSON as Readium's
 /// `Locator`, so `ReaderUI` converts with `Locator(jsonString:)` / `locator.jsonString`.
+/// An empty href and type with only total progression represents a percent-only import.
 public struct BookLocator: Hashable, Codable, Sendable {
     public struct Locations: Hashable, Codable, Sendable {
         public var fragments: [String]?
@@ -52,6 +53,17 @@ public struct BookLocator: Hashable, Codable, Sendable {
 }
 
 extension BookLocator {
+    /// A percent-only import. Resolve with Readium's `publication.locate(progression:)` on open.
+    public init(totalProgression: Double) {
+        self.init(href: "", type: "", locations: .init(totalProgression: totalProgression))
+    }
+
+    /// The progression ReaderUI should resolve before passing the locator to Readium.
+    public var unresolvedTotalProgression: Double? {
+        guard href.isEmpty, type.isEmpty else { return nil }
+        return locations.totalProgression
+    }
+
     public init(jsonString: String) throws {
         self = try JSONDecoder().decode(BookLocator.self, from: Data(jsonString.utf8))
     }

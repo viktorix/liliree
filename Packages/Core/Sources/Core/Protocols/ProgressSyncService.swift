@@ -1,13 +1,43 @@
 import Foundation
 
-/// Syncs per-book state through the sync folder (`/.liliree/` on the user's storage).
+/// Syncs reading state and shared settings through a configurable folder on the user's storage.
 /// Implemented by `SyncEngine`.
 ///
 /// Reads return `nil` when nothing is stored. Saves are last-write-wins per book, by
 /// timestamp; implementations may debounce pushes.
 public protocol ProgressSyncService: Sendable {
+    /// This device's cached resume position, including an initial restore or an accepted remote position.
     func progress(for bookKey: BookKey) async throws -> ReadingProgress?
+    /// Saves locally and queues a push. An accepted remote position can be re-saved here with a fresh timestamp.
     func save(_ progress: ReadingProgress) async throws
+
+    /// Refreshes synced state on launch. Remote progress can seed books without a local resume position.
+    func pullOnLaunch() async throws
+
+    /// Refreshes one book before opening it. Prompts when a position from another device is newer and further ahead.
+    /// A missing remote device ID counts as another device. An ID equal to the local device ID counts as this device.
+    /// A prompt leaves the local position in place until the user accepts. With no local position, restores
+    /// the remote position and returns nil.
+    ///
+    /// A newer position at or behind the local position leaves the local position in place and returns nil.
+    /// The next local save wins by timestamp. Declining and closing without saving can show the prompt again
+    /// on the next open. Persisting a decline is deferred beyond phase 2.
+    func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress?
+
+    /// Requests a push of pending changes on pause, background, or close. The service owns debouncing and offline retries.
+    func flush() async throws
+
+    func library() async throws -> SyncedLibrary?
+    /// Guards against replacing a file with a newer schema, including when flushing queued writes.
+    func save(_ library: SyncedLibrary) async throws
+
+    func settings() async throws -> SyncedReaderSettings?
+    /// Guards against replacing a file with a newer schema. The app only uses these preferences when typography sync is on.
+    func save(_ settings: SyncedReaderSettings) async throws
+
+    /// Atomically checks and updates the local resume position and queues the import for upload.
+    /// Returns false for an unapproved overwrite. Throws for an entry that could not be saved.
+    func applyImport(_ selection: ImportSelection) async throws -> Bool
 
     func marker(for bookKey: BookKey) async throws -> StopMarker?
     func save(_ marker: StopMarker) async throws
