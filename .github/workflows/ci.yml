@@ -65,26 +65,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Pinned to the exact version the macos-26 image provides. The DerivedData cache key
-      # includes it, so bump it deliberately: a new Xcode starts from a cold cache.
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: "26.6"
+      # Pins Xcode and restores DerivedData, usually from the latest main cache
+      # (warm-cache.yml). PR runs never save a cache.
+      - id: setup
+        uses: ./.github/actions/setup-build
 
-      - name: Show toolchain
-        run: xcodebuild -version && swift --version
-
-      # Holds build products and SourcePackages (resolved checkouts), so it replaces the old
-      # SwiftPM cache. Saved only when the key misses.
-      - name: Cache DerivedData
-        uses: actions/cache@v6
-        with:
-          path: |
-            ${{ runner.temp }}/DerivedData
-            !${{ runner.temp }}/DerivedData/Logs
-            !${{ runner.temp }}/DerivedData/ModuleCache.noindex
-          key: deriveddata-${{ runner.os }}-xcode26.6-${{ hashFiles('Liliree.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/*/Package.swift') }}
-          restore-keys: deriveddata-${{ runner.os }}-xcode26.6-
+      - name: Show restored cache
+        env:
+          MATCHED_KEY: ${{ steps.setup.outputs.matched-key }}
+        run: |
+          echo "Restored DerivedData from: ${MATCHED_KEY:-(nothing, cold build)}"
 
       - name: Pick simulator
         run: |

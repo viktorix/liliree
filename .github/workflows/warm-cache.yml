@@ -1,0 +1,46 @@
+# Keeps an up-to-date DerivedData cache on main, so every PR restores a warm build.
+# This workflow only builds and saves the cache. Tests still run on PRs only (ci.yml).
+name: Warm cache
+
+on:
+  push:
+    branches: [main]
+    # Same docs-only files the `changes` job in ci.yml ignores.
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "COPYING.iOS"
+      - "**/.gitignore"
+      - "Local.xcconfig.example"
+  workflow_dispatch:
+
+# Back-to-back merges only warm the latest commit.
+concurrency:
+  group: warm-cache-main
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    name: Warm DerivedData cache
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: setup
+        uses: ./.github/actions/setup-build
+
+      - name: Build app and tests
+        env:
+          DERIVED_DATA: ${{ runner.temp }}/DerivedData
+        run: scripts/test-packages.sh --build-only
+
+      # The path list must match the restore step in .github/actions/setup-build exactly.
+      - name: Save DerivedData
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ runner.temp }}/DerivedData
+            !${{ runner.temp }}/DerivedData/Logs
+            !${{ runner.temp }}/DerivedData/ModuleCache.noindex
+          key: ${{ steps.setup.outputs.key }}

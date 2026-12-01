@@ -15,7 +15,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 
 ### App
 - Xcode project (`Liliree.xcodeproj`, bundle ID `com.liliree.reader`) with six local packages.
-- CI (`scripts/test-packages.sh`) builds the app and all package tests once, from the `Liliree` scheme and its test plan (`Liliree.xctestplan`), with the app's `Package.resolved`. It then tests only the changed packages on an iOS simulator. DerivedData is cached per Xcode version and dependency hash (~580 MB). A full run takes ~12 min cold and 7–11 min warm, down from ~22 min ([#30](https://github.com/viktorix/liliree/pull/30)). Caches saved on a PR branch can't be used by other PRs, so each new PR starts cold.
+- CI (`scripts/test-packages.sh`) builds the app and all package tests once, from the `Liliree` scheme and its test plan (`Liliree.xctestplan`), with the app's `Package.resolved`. It then tests only the changed packages on an iOS simulator. A full run takes ~12 min cold and 6.5–11 min with a cache hit, down from ~22 min ([#30](https://github.com/viktorix/liliree/pull/30)); the DerivedData cache is ~580 MB. `main` warms the cache with a build-only job on every code merge. PRs restore from it and don't save their own. Both workflows share the Xcode version and cache keys; caches include the dependency hash and commit SHA so each merge can refresh them. Tests run on PRs only. Main cache timing and restore verification are pending the warm-cache PR's merge.
 - App icon is empty.
 - Set the development team before building for a device.
 
