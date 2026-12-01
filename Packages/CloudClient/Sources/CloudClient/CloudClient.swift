@@ -10,16 +10,21 @@ public actor CloudClient: CloudFileService {
     private let kit: NextcloudKit
     private let credentials: any NextcloudCredentialStore
     private let coverTransport: CoverTransport?
+    private let folderItems: (@Sendable (DAVPath) async throws -> [CloudItem])?
+    private let syncFolder: DAVPath
     private let sessionID = UUID().uuidString
 
-    public init(account: CloudAccount) throws {
-        try self.init(account: account, credentials: NextcloudKeychain())
+    /// Uses the device's sync configuration to scope JSON file access for this account.
+    public init(account: CloudAccount, syncConfiguration: SyncConfiguration = .init()) throws {
+        try self.init(account: account, syncConfiguration: syncConfiguration, credentials: NextcloudKeychain())
     }
 
     init(
         account: CloudAccount,
+        syncConfiguration: SyncConfiguration = .init(),
         credentials: any NextcloudCredentialStore,
-        coverTransport: CoverTransport? = nil
+        coverTransport: CoverTransport? = nil,
+        folderItems: (@Sendable (DAVPath) async throws -> [CloudItem])? = nil
     ) throws {
         guard account.provider == .nextcloud, !account.loginName.isEmpty else {
             throw CloudError.unauthorized
@@ -29,6 +34,8 @@ public actor CloudClient: CloudFileService {
         self.account = account
         self.credentials = credentials
         self.coverTransport = coverTransport
+        self.folderItems = folderItems
+        syncFolder = try DAVPath(syncConfiguration.folderPath)
         kit = NextcloudSupport.makeKit()
     }
 
@@ -54,6 +61,15 @@ public actor CloudClient: CloudFileService {
     ) async throws {
         let path = try DAVPath(path)
         let root = try authenticatedSession().root
+        try await download(path, root: root, to: destination, progress: progress)
+    }
+
+    private func download(
+        _ path: DAVPath,
+        root: DAVRoot,
+        to destination: URL,
+        progress: (@Sendable (Double) -> Void)?
+    ) async throws {
         let manager = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try manager.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -84,15 +100,20 @@ public actor CloudClient: CloudFileService {
     }
 
     public func readFile(at path: String) async throws -> Data {
+        let path = try syncJSONPath(path)
+        let root = try authenticatedSession().root
+        for folder in path.parent.ancestors {
+            try await requireFolder(at: folder, root: root)
+        }
         let folder = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appending(path: "download")
-        try await download(path, to: file, progress: nil)
+        try await download(path, root: root, to: file, progress: nil)
         return try Data(contentsOf: file)
     }
 
     public func writeFile(_ data: Data, to path: String) async throws {
-        let path = try Self.syncJSONPath(path)
+        let path = try syncJSONPath(path)
         let root = try authenticatedSession().root
         for folder in path.parent.ancestors {
             do {
@@ -126,7 +147,7 @@ public actor CloudClient: CloudFileService {
     }
 
     public func deleteItem(at path: String) async throws {
-        let path = try Self.syncJSONPath(path)
+        let path = try syncJSONPath(path)
         let root = try authenticatedSession().root
         for folder in path.parent.ancestors {
             try await requireFolder(at: folder, root: root)
@@ -207,7 +228,11 @@ public actor CloudClient: CloudFileService {
     }
 
     private func requireFolder(at path: DAVPath, root: DAVRoot) async throws {
-        let items = try await properties(at: path, root: root, depth: "0", folderURL: true)
+        let items = if let folderItems {
+            try await folderItems(path)
+        } else {
+            try await properties(at: path, root: root, depth: "0", folderURL: true)
+        }
         try Self.requireFolder(at: path, in: items)
     }
 
@@ -220,9 +245,9 @@ public actor CloudClient: CloudFileService {
         }
     }
 
-    private static func syncJSONPath(_ rawPath: String) throws -> DAVPath {
+    private func syncJSONPath(_ rawPath: String) throws -> DAVPath {
         let path = try DAVPath(rawPath)
-        guard path.isSyncJSON else { throw CloudError.notFound(path: rawPath) }
+        guard path.isSyncJSON(in: syncFolder) else { throw CloudError.notFound(path: rawPath) }
         return path
     }
 

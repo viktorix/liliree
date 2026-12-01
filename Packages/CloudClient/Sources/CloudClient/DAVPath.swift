@@ -28,8 +28,9 @@ struct DAVPath: Equatable, Sendable {
         components.indices.map { Self(components: Array(components.prefix($0 + 1))) }
     }
 
-    var isSyncJSON: Bool {
-        components.count >= 2 && components.first == ".liliree" && components.last?.hasSuffix(".json") == true
+    func isSyncJSON(in folder: DAVPath) -> Bool {
+        components.count > folder.components.count && components.starts(with: folder.components)
+            && components.last?.hasSuffix(".json") == true
     }
 
     static func isValidComponent(_ component: String) -> Bool {

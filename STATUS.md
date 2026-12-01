@@ -75,10 +75,11 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - New persisted fields or enum values require a schema version bump. Older app versions refuse to write the newer file until updated.
 - Local sync folder and typography configuration, including E2EE validation, and a credential-free QR setup payload.
 - Sync lifecycle, cross-device resume prompts, and confirmed import apply contracts. Mocks cover the Settings screens and a sample EPUB with newer local import progress and an iPad further ahead.
-- SyncEngine and MoonImport implementation start after the Core PR merges. Moon+ samples are available to the owner outside the repo. Custom sync paths also need a CloudClient follow-up.
+- SyncEngine and MoonImport implementation start after the Core PR merges. Moon+ samples are available to the owner outside the repo.
 
 ### CloudClient
 - Nextcloud app passwords are saved as synchronizable iCloud Keychain items. Existing device-only items still load and can be removed.
+- Sync JSON reads and writes are scoped to the device's configured sync folder. Encrypted folders and their descendants are refused.
 - Cross-device setup and device verification are pending.
 
 ## Phase 3: Progress UX

@@ -33,11 +33,69 @@ import Testing
         #expect(throws: CloudError.notFound(path: path)) { try DAVPath(path) }
     }
 
+    let syncFolder = try DAVPath(SyncConfiguration.defaultFolderPath)
     let state = try DAVPath("/.liliree/stats/book/device.json")
-    #expect(state.isSyncJSON)
+    #expect(state.isSyncJSON(in: syncFolder))
     #expect(state.parent.ancestors.map(\.value) == ["/.liliree", "/.liliree/stats", "/.liliree/stats/book"])
-    #expect(try !DAVPath("/Books/book.epub").isSyncJSON)
-    #expect(try !DAVPath("/.liliree/book.pdf").isSyncJSON)
+    #expect(try !DAVPath("/Books/book.epub").isSyncJSON(in: syncFolder))
+    #expect(try !DAVPath("/.liliree/book.pdf").isSyncJSON(in: syncFolder))
+}
+
+@Test func customSyncFolderAllowsJSONAccess() async throws {
+    let configuration = try SyncConfiguration(folderPath: "/Library/My Sync/")
+    let parent = configuration.folderPath + "/progress"
+    let path = parent + "/book.json"
+    let cloud = try syncFolderClient(configuration) { folder in
+        if folder.value == parent { throw SyncFolderProbe.reachedParent }
+        return [CloudItem(path: folder.value, isFolder: true)]
+    }
+
+    await #expect(throws: SyncFolderProbe.reachedParent) { try await cloud.readFile(at: path) }
+    await #expect(throws: SyncFolderProbe.reachedParent) { try await cloud.writeFile(Data(), to: path) }
+}
+
+@Test func syncJSONRejectsPathsOutsideConfiguredFolder() async throws {
+    let configuration = try SyncConfiguration(folderPath: "/Library/My Sync")
+    let cloud = try syncFolderClient(configuration) { _ in throw SyncFolderProbe.reachedParent }
+
+    for path in ["/.liliree/settings.json", "/Library/My Sync Backup/settings.json", "/Library/My Sync/file.epub",
+                 "/Library/My Sync/../settings.json", "/Library/My Sync"] {
+        let error = CloudError.notFound(path: path)
+        await #expect(throws: error) { try await cloud.readFile(at: path) }
+        await #expect(throws: error) { try await cloud.writeFile(Data(), to: path) }
+        await #expect(throws: error) { try await cloud.deleteItem(at: path) }
+    }
+}
+
+@Test(arguments: ["/Private", "/Private/Liliree"])
+func syncJSONRejectsEncryptedFolderAndAncestors(encryptedPath: String) async throws {
+    let configuration = try SyncConfiguration(folderPath: "/Private/Liliree")
+    let cloud = try syncFolderClient(configuration) { folder in
+        [CloudItem(path: folder.value, isFolder: true, isEndToEndEncrypted: folder.value == encryptedPath)]
+    }
+    let path = configuration.folderPath + "/progress/book.json"
+    let error = CloudError.endToEndEncrypted(path: encryptedPath)
+
+    await #expect(throws: error) { try await cloud.readFile(at: path) }
+    await #expect(throws: error) { try await cloud.writeFile(Data(), to: path) }
+    await #expect(throws: error) { try await cloud.deleteItem(at: path) }
+}
+
+private enum SyncFolderProbe: Error {
+    case reachedParent
+}
+
+private func syncFolderClient(
+    _ configuration: SyncConfiguration,
+    folderItems: @escaping @Sendable (DAVPath) async throws -> [CloudItem]
+) throws -> CloudClient {
+    let account = CloudAccount(
+        provider: .nextcloud, serverURL: try #require(URL(string: "https://cloud.example")),
+        loginName: UUID().uuidString
+    )
+    let credentials = TestCredentialStore()
+    credentials.save(NextcloudCredential(userID: "reader", appPassword: "test-password"), for: account)
+    return try CloudClient(account: account, syncConfiguration: configuration, credentials: credentials, folderItems: folderItems)
 }
 
 @Test func mapsWebDAVEntriesAndRejectsEncryptedFolders() throws {
