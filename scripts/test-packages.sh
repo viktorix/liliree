@@ -1,16 +1,32 @@
 #!/usr/bin/env bash
-# Runs package tests on an iOS simulator.
+# Builds the app and all package test targets once, then runs package tests on an iOS simulator.
 # Usage: scripts/test-packages.sh [Package ...]   (no arguments: all packages)
+#        scripts/test-packages.sh --build-only    (build the app and tests, run nothing)
 # Set SIMULATOR_ID to pick a simulator; otherwise the first available iPhone is used.
+# Set DERIVED_DATA to change where build products go (default: .build/DerivedData).
+#
+# Everything builds from the Liliree scheme, whose test plan (Liliree.xctestplan) holds every
+# package's test target. One build shares Core and third-party dependencies between the app and
+# the tests, and uses the app's Package.resolved.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-packages=("$@")
-if [ ${#packages[@]} -eq 0 ]; then
-  packages=(Core CloudClient SyncEngine MoonImport LibraryUI ReaderUI)
+all=(Core CloudClient SyncEngine MoonImport LibraryUI ReaderUI)
+
+packages=()
+if [ "${1:-}" = "--build-only" ]; then
+  shift
+  if [ $# -gt 0 ]; then
+    echo "error: --build-only takes no packages" >&2
+    exit 2
+  fi
+elif [ $# -eq 0 ]; then
+  packages=("${all[@]}")
+else
+  packages=("$@")
 fi
 
-for package in "${packages[@]}"; do
+for package in ${packages[@]+"${packages[@]}"}; do
   if [ ! -f "$root/Packages/$package/Package.swift" ]; then
     known=$(cd "$root/Packages" && ls -d -- */ | tr -d / | xargs)
     echo "error: unknown package '$package'. Known packages: $known" >&2
@@ -19,19 +35,36 @@ for package in "${packages[@]}"; do
 done
 
 sim="${SIMULATOR_ID:-$("$root/scripts/simulator-id.sh")}"
+derived_data="${DERIVED_DATA:-$root/.build/DerivedData}"
 echo "Using simulator $sim"
+echo "Using DerivedData $derived_data"
 
+common=(
+  -project "$root/Liliree.xcodeproj"
+  -scheme Liliree
+  -destination "platform=iOS Simulator,id=$sim"
+  -derivedDataPath "$derived_data"
+  -onlyUsePackageVersionsFromResolvedFile
+  -skipPackagePluginValidation
+  -quiet
+)
+
+echo "::group::Build app and tests"
+xcodebuild build-for-testing "${common[@]}" \
+  CODE_SIGNING_ALLOWED=NO \
+  COMPILER_INDEX_STORE_ENABLE=NO
+echo "::endgroup::"
+
+if [ ${#packages[@]} -eq 0 ]; then
+  echo "No packages to test."
+  exit 0
+fi
+
+only=()
 for package in "${packages[@]}"; do
-  cd "$root/Packages/$package"
-  scheme="$package"
-  if xcodebuild -list 2>/dev/null | grep -qx "        $package-Package"; then
-    scheme="$package-Package"
-  fi
-  echo "::group::Test $package ($scheme)"
-  xcodebuild test \
-    -scheme "$scheme" \
-    -destination "platform=iOS Simulator,id=$sim" \
-    -skipPackagePluginValidation \
-    -quiet
-  echo "::endgroup::"
+  only+=("-only-testing:${package}Tests")
 done
+
+echo "::group::Test ${packages[*]}"
+xcodebuild test-without-building "${common[@]}" "${only[@]}"
+echo "::endgroup::"

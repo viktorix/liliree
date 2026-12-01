@@ -1,0 +1,55 @@
+{
+  "configurations": [
+    {
+      "id": "4D1A1C8E-5B0F-4F6A-9C61-2E7A5F0B1C01",
+      "name": "Default",
+      "options": {}
+    }
+  ],
+  "defaultOptions": {},
+  "testTargets": [
+    {
+      "target": {
+        "containerPath": "container:Packages/Core",
+        "identifier": "CoreTests",
+        "name": "CoreTests"
+      }
+    },
+    {
+      "target": {
+        "containerPath": "container:Packages/CloudClient",
+        "identifier": "CloudClientTests",
+        "name": "CloudClientTests"
+      }
+    },
+    {
+      "target": {
+        "containerPath": "container:Packages/SyncEngine",
+        "identifier": "SyncEngineTests",
+        "name": "SyncEngineTests"
+      }
+    },
+    {
+      "target": {
+        "containerPath": "container:Packages/MoonImport",
+        "identifier": "MoonImportTests",
+        "name": "MoonImportTests"
+      }
+    },
+    {
+      "target": {
+        "containerPath": "container:Packages/LibraryUI",
+        "identifier": "LibraryUITests",
+        "name": "LibraryUITests"
+      }
+    },
+    {
+      "target": {
+        "containerPath": "container:Packages/ReaderUI",
+        "identifier": "ReaderUITests",
+        "name": "ReaderUITests"
+      }
+    }
+  ],
+  "version": 1
+}

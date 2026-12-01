@@ -65,39 +65,41 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Pinned to the exact version the macos-26 image provides. The DerivedData cache key
+      # includes it, so bump it deliberately: a new Xcode starts from a cold cache.
       - uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: "26.6"
 
       - name: Show toolchain
         run: xcodebuild -version && swift --version
 
-      - name: Cache Swift packages
+      # Holds build products and SourcePackages (resolved checkouts), so it replaces the old
+      # SwiftPM cache. Saved only when the key misses.
+      - name: Cache DerivedData
         uses: actions/cache@v6
         with:
-          path: ~/Library/Caches/org.swift.swiftpm
-          key: spm-${{ runner.os }}-${{ hashFiles('Liliree.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/*/Package.swift') }}
-          restore-keys: spm-${{ runner.os }}-
+          path: |
+            ${{ runner.temp }}/DerivedData
+            !${{ runner.temp }}/DerivedData/Logs
+            !${{ runner.temp }}/DerivedData/ModuleCache.noindex
+          key: deriveddata-${{ runner.os }}-xcode26.6-${{ hashFiles('Liliree.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Packages/*/Package.swift') }}
+          restore-keys: deriveddata-${{ runner.os }}-xcode26.6-
 
       - name: Pick simulator
-        run: echo "SIMULATOR_ID=$(scripts/simulator-id.sh)" >> "$GITHUB_ENV"
-
-      - name: Build app
         run: |
-          xcodebuild build \
-            -project Liliree.xcodeproj \
-            -scheme Liliree \
-            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
-            -onlyUsePackageVersionsFromResolvedFile \
-            -skipPackagePluginValidation \
-            CODE_SIGNING_ALLOWED=NO \
-            -quiet
+          SIMULATOR_ID=$(scripts/simulator-id.sh)
+          echo "SIMULATOR_ID=$SIMULATOR_ID" >> "$GITHUB_ENV"
+          # Boot now so it's ready by the time the build finishes. Don't wait for it.
+          nohup sh -c "xcrun simctl boot '$SIMULATOR_ID' || true" >/dev/null 2>&1 &
 
-      - name: Test packages
-        if: needs.changes.outputs.packages != ''
+      # Builds the app and every package's tests once, then tests the changed packages.
+      # An empty PACKAGES list only builds.
+      - name: Build app and test packages
         env:
           PACKAGES: ${{ needs.changes.outputs.packages }}
+          DERIVED_DATA: ${{ runner.temp }}/DerivedData
         run: |
           # PACKAGES is a space-separated list; split it into arguments.
           # shellcheck disable=SC2086
-          scripts/test-packages.sh $PACKAGES
+          scripts/test-packages.sh ${PACKAGES:---build-only}
