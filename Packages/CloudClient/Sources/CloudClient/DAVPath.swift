@@ -2,7 +2,7 @@ import Core
 import Foundation
 import NextcloudKit
 
-struct DAVPath: Equatable, Sendable {
+struct DAVPath: Hashable, Sendable {
     let components: [String]
 
     init(_ path: String) throws {
@@ -28,8 +28,13 @@ struct DAVPath: Equatable, Sendable {
         components.indices.map { Self(components: Array(components.prefix($0 + 1))) }
     }
 
-    var isSyncJSON: Bool {
-        components.count >= 2 && components.first == ".liliree" && components.last?.hasSuffix(".json") == true
+    func isAtOrUnder(_ folder: DAVPath) -> Bool {
+        components.starts(with: folder.components)
+    }
+
+    func isSyncJSON(in folder: DAVPath) -> Bool {
+        components.count > folder.components.count && isAtOrUnder(folder)
+            && components.last?.hasSuffix(".json") == true
     }
 
     static func isValidComponent(_ component: String) -> Bool {

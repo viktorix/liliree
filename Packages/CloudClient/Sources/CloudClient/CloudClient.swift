@@ -10,16 +10,32 @@ public actor CloudClient: CloudFileService {
     private let kit: NextcloudKit
     private let credentials: any NextcloudCredentialStore
     private let coverTransport: CoverTransport?
+    private let folderItems: (@Sendable (DAVPath) async throws -> [CloudItem])?
+    private let syncFileTransport: SyncFileTransport?
+    private let syncFolder: DAVPath
     private let sessionID = UUID().uuidString
+    private var checkedFolders: Set<DAVPath> = []
+    private var folderCacheGeneration = 0
 
-    public init(account: CloudAccount) throws {
-        try self.init(account: account, credentials: NextcloudKeychain())
+    /// Overrides sync-file transfers and folder creation in tests.
+    struct SyncFileTransport: Sendable {
+        var read: @Sendable (DAVPath) async throws -> Data
+        var write: @Sendable (Data, DAVPath) async throws -> NKError
+        var createFolder: @Sendable (DAVPath) async throws -> Void
+    }
+
+    /// Uses the device's sync configuration to scope JSON file access for this account.
+    public init(account: CloudAccount, syncConfiguration: SyncConfiguration = .init()) throws {
+        try self.init(account: account, syncConfiguration: syncConfiguration, credentials: NextcloudKeychain())
     }
 
     init(
         account: CloudAccount,
+        syncConfiguration: SyncConfiguration = .init(),
         credentials: any NextcloudCredentialStore,
-        coverTransport: CoverTransport? = nil
+        coverTransport: CoverTransport? = nil,
+        folderItems: (@Sendable (DAVPath) async throws -> [CloudItem])? = nil,
+        syncFileTransport: SyncFileTransport? = nil
     ) throws {
         guard account.provider == .nextcloud, !account.loginName.isEmpty else {
             throw CloudError.unauthorized
@@ -29,6 +45,9 @@ public actor CloudClient: CloudFileService {
         self.account = account
         self.credentials = credentials
         self.coverTransport = coverTransport
+        self.folderItems = folderItems
+        self.syncFileTransport = syncFileTransport
+        syncFolder = try DAVPath(syncConfiguration.folderPath)
         kit = NextcloudSupport.makeKit()
     }
 
@@ -38,13 +57,15 @@ public actor CloudClient: CloudFileService {
 
     public func listFolder(at path: String) async throws -> [CloudItem] {
         let path = try DAVPath(path)
-        let root = try authenticatedSession().root
-        let items = try await properties(at: path, root: root, depth: "1", folderURL: true)
-        try Self.requireFolder(at: path, in: items)
+        return try await withSyncFolderCacheInvalidation(onFailureAt: path) {
+            let root = try authenticatedSession().root
+            let items = try await properties(at: path, root: root, depth: "1", folderURL: true)
+            try Self.requireFolder(at: path, in: items)
 
-        // Core exposes the underlying folder, so the picker and sync engine can also see
-        // folders, hidden paths, and non-book files. Use CloudItem.bookFormat for the library.
-        return items.filter { $0.path != path.value && (try? DAVPath($0.path).parent) == path }
+            // Core exposes the underlying folder, so the picker and sync engine can also see
+            // folders, hidden paths, and non-book files. Use CloudItem.bookFormat for the library.
+            return items.filter { $0.path != path.value && (try? DAVPath($0.path).parent) == path }
+        }
     }
 
     public func download(
@@ -54,6 +75,15 @@ public actor CloudClient: CloudFileService {
     ) async throws {
         let path = try DAVPath(path)
         let root = try authenticatedSession().root
+        try await download(path, root: root, to: destination, progress: progress)
+    }
+
+    private func download(
+        _ path: DAVPath,
+        root: DAVRoot,
+        to destination: URL,
+        progress: (@Sendable (Double) -> Void)?
+    ) async throws {
         let manager = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try manager.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -84,30 +114,52 @@ public actor CloudClient: CloudFileService {
     }
 
     public func readFile(at path: String) async throws -> Data {
-        let folder = try makeTemporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appending(path: "download")
-        try await download(path, to: file, progress: nil)
-        return try Data(contentsOf: file)
+        let path = try syncJSONPath(path)
+        let root = try authenticatedSession().root
+        let folders = path.parent.ancestors
+        for folder in folders {
+            try await requireFolder(at: folder, root: root)
+        }
+        do {
+            if let syncFileTransport {
+                return try await syncFileTransport.read(path)
+            }
+            let folder = try makeTemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let file = folder.appending(path: "download")
+            try await download(path, root: root, to: file, progress: nil)
+            return try Data(contentsOf: file)
+        } catch CloudError.endToEndEncrypted(let folder) {
+            // An explicit encryption error can identify an ancestor even during a file transfer.
+            if folders.contains(where: { $0.value == folder }) { clearFolderCache() }
+            throw CloudError.endToEndEncrypted(path: folder)
+        }
     }
 
     public func writeFile(_ data: Data, to path: String) async throws {
-        let path = try Self.syncJSONPath(path)
+        let path = try syncJSONPath(path)
         let root = try authenticatedSession().root
-        for folder in path.parent.ancestors {
-            do {
-                try await requireFolder(at: folder, root: root)
-            } catch CloudError.notFound {
-                let result = try await nextcloudRequest { [kit, sessionID] task in
-                    await kit.createFolderAsync(serverUrlFileName: root.sdkURL(folder), account: sessionID, taskHandler: task)
-                }
-                // Another writer may create the folder between PROPFIND and MKCOL.
-                if result.responseData?.response?.statusCode == 405 {
-                    try await requireFolder(at: folder, root: root)
-                } else {
-                    try NextcloudSupport.check(result.error, path: folder.value)
-                }
+        let folders = path.parent.ancestors
+        for attempt in 1...2 {
+            for folder in folders {
+                try await requireFolder(at: folder, root: root, createIfMissing: true)
             }
+
+            let error = try await uploadSyncFile(data, at: path, root: root)
+            try Task.checkCancellation()
+            // PUT can report a missing parent as 409 Conflict or 404 Not Found.
+            if error.errorCode == 409 || error.errorCode == 404 {
+                clearFolderCache()
+                if attempt == 1 { continue }
+            }
+            try NextcloudSupport.check(error, path: path.value)
+            return
+        }
+    }
+
+    private func uploadSyncFile(_ data: Data, at path: DAVPath, root: DAVRoot) async throws -> NKError {
+        if let syncFileTransport {
+            return try await syncFileTransport.write(data, path)
         }
         let temporary = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -122,11 +174,11 @@ public actor CloudClient: CloudFileService {
                 taskHandler: task
             )
         }
-        try NextcloudSupport.check(result.error, path: path.value)
+        return result.error
     }
 
     public func deleteItem(at path: String) async throws {
-        let path = try Self.syncJSONPath(path)
+        let path = try syncJSONPath(path)
         let root = try authenticatedSession().root
         for folder in path.parent.ancestors {
             try await requireFolder(at: folder, root: root)
@@ -206,9 +258,67 @@ public actor CloudClient: CloudFileService {
         return (result.files ?? []).compactMap { root.item($0, rootSentinel: kit.nkCommonInstance.rootFileName) }
     }
 
-    private func requireFolder(at path: DAVPath, root: DAVRoot) async throws {
-        let items = try await properties(at: path, root: root, depth: "0", folderURL: true)
+    private func requireFolder(at path: DAVPath, root: DAVRoot, createIfMissing: Bool = false) async throws {
+        guard !checkedFolders.contains(path) else { return }
+        let generation = folderCacheGeneration
+        try await withSyncFolderCacheInvalidation(onFailureAt: path) {
+            do {
+                try await checkFolder(at: path, root: root)
+            } catch CloudError.notFound where createIfMissing {
+                try await createSyncFolder(at: path, root: root)
+            }
+        }
+        // An in-flight lookup must not repopulate the cache after an error clears it.
+        if generation == folderCacheGeneration { checkedFolders.insert(path) }
+    }
+
+    private func checkFolder(at path: DAVPath, root: DAVRoot) async throws {
+        let items = if let folderItems {
+            try await folderItems(path)
+        } else {
+            try await properties(at: path, root: root, depth: "0", folderURL: true)
+        }
         try Self.requireFolder(at: path, in: items)
+    }
+
+    private func createSyncFolder(at path: DAVPath, root: DAVRoot) async throws {
+        if let syncFileTransport {
+            try await syncFileTransport.createFolder(path)
+            return
+        }
+        let result = try await nextcloudRequest { [kit, sessionID] task in
+            await kit.createFolderAsync(serverUrlFileName: root.sdkURL(path), account: sessionID, taskHandler: task)
+        }
+        // Another writer may create the folder between PROPFIND and MKCOL.
+        if result.responseData?.response?.statusCode == 405 {
+            try await checkFolder(at: path, root: root)
+        } else {
+            try NextcloudSupport.check(result.error, path: path.value)
+        }
+    }
+
+    private func withSyncFolderCacheInvalidation<Value: Sendable>(
+        onFailureAt path: DAVPath,
+        _ operation: () async throws -> Value
+    ) async throws -> Value {
+        do {
+            return try await operation()
+        } catch let error as CloudError {
+            switch error {
+            case .notFound, .endToEndEncrypted:
+                if path.isAtOrUnder(syncFolder) || syncFolder.isAtOrUnder(path) {
+                    clearFolderCache()
+                }
+            default:
+                break
+            }
+            throw error
+        }
+    }
+
+    private func clearFolderCache() {
+        checkedFolders.removeAll()
+        folderCacheGeneration += 1
     }
 
     static func requireFolder(at path: DAVPath, in items: [CloudItem]) throws {
@@ -220,9 +330,9 @@ public actor CloudClient: CloudFileService {
         }
     }
 
-    private static func syncJSONPath(_ rawPath: String) throws -> DAVPath {
+    private func syncJSONPath(_ rawPath: String) throws -> DAVPath {
         let path = try DAVPath(rawPath)
-        guard path.isSyncJSON else { throw CloudError.notFound(path: rawPath) }
+        guard path.isSyncJSON(in: syncFolder) else { throw CloudError.notFound(path: rawPath) }
         return path
     }
 
