@@ -15,6 +15,7 @@ public actor SyncEngine: ProgressSyncService {
     let device: DeviceIdentity
     let localDirectory: URL
     var records: [String: ProgressRecord]
+    var shared: SharedState
     private var flushTask: Task<Void, any Error>?
 
     /// Flush callers within this two-second window share one awaited push. This is a
@@ -46,6 +47,12 @@ public actor SyncEngine: ProgressSyncService {
                 ProgressRecord.self, from: Data(contentsOf: url))
         }
         records = loaded
+        let sharedURL = localDirectory.appendingPathComponent("shared.json")
+        if FileManager.default.fileExists(atPath: sharedURL.path) {
+            shared = try SyncJSON.decode(SharedState.self, from: Data(contentsOf: sharedURL))
+        } else {
+            shared = SharedState()
+        }
     }
 
     public func progress(for bookKey: BookKey) throws -> ReadingProgress? {
@@ -87,6 +94,13 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     func pushPending() async throws {
+        var firstError: (any Error)?
+        do { try await pushProgressPending() } catch { firstError = error }
+        do { try await pushSharedPending() } catch { if firstError == nil { firstError = error } }
+        if let firstError { throw firstError }
+    }
+
+    private func pushProgressPending() async throws {
         var firstError: (any Error)?
         // Re-snapshot after each pass, including saves made during an upload.
         while true {
@@ -130,6 +144,13 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     public func pullOnLaunch() async throws {
+        var firstError: (any Error)?
+        do { try await pullProgressOnLaunch() } catch { firstError = error }
+        do { try await pullSharedOnLaunch() } catch { if firstError == nil { firstError = error } }
+        if let firstError { throw firstError }
+    }
+
+    private func pullProgressOnLaunch() async throws {
         let items: [CloudItem]
         do { items = try await storage.listFolder(at: remotePath("progress")) }
         catch CloudError.notFound {
@@ -214,23 +235,5 @@ public enum SyncEngineError: Error, Equatable, Sendable {
     case localDirectoryScopeMismatch
     case invalidFileComponent(String)
     case mismatchedBookKey
-    /// These protocol operations arrive in the separate shared-state PR.
-    case sharedStateNotImplemented
-}
-
-// Explicit until PR B replaces these witnesses; never silently drop saves.
-extension SyncEngine {
-    public func library() throws -> SyncedLibrary? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ library: SyncedLibrary) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func settings() throws -> SyncedReaderSettings? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ settings: SyncedReaderSettings) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func marker(for bookKey: BookKey) throws -> StopMarker? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ marker: StopMarker) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func removeMarker(for bookKey: BookKey) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func metadataOverride(for bookKey: BookKey) throws -> MetadataOverride? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ override: MetadataOverride) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func sessions(for bookKey: BookKey) throws -> [ReadingSession] { throw SyncEngineError.sharedStateNotImplemented }
-    public func append(_ session: ReadingSession) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func collections() throws -> [BookCollection] { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ collections: [BookCollection]) throws { throw SyncEngineError.sharedStateNotImplemented }
+    case foreignDeviceSession
 }

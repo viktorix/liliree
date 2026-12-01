@@ -28,7 +28,8 @@ normally and keep pending work on disk. Retry by calling `flush` again after
 connectivity returns. Other errors throw and keep failed entries queued, while
 independent books can still upload. A process killed before flushing loses no saved
 position or pending flag. Each book's local position, remote cache, listing
-fingerprint, and queue revision live in one atomically replaced JSON record.
+fingerprint, and queue revision live in one atomically replaced JSON record. Shared
+state and its queue revisions use an atomically replaced `shared.json` locally.
 
 Remote progress is `<syncFolder>/progress/<bookKey>.json`:
 
@@ -48,14 +49,53 @@ modified date second. Fingerprints survive engine recreation. With three remote
 books, a new device makes **one listing + three reads** on its first launch, then
 **one listing + zero reads** on an unchanged second launch. One changed book adds
 one read. A missing folder is empty. Providers with neither validator require reads
-on every launch. These counts are CloudFileService calls; provider authentication
-or folder validation can add transport requests. Open always makes one fresh read.
+on every launch. These are the progress-only counts. The complete launch also reads
+`library.json`, `settings.json`, and `collections.json`, lists `markers/` and
+`metadata/`, and reads any new/changed per-book files there. It writes one library
+heartbeat with this device's current `lastSeen`, preserving remote folders unless
+`save(_ library:)` explicitly queued a folder change. For three progress books and
+no marker/metadata files:
+
+| Launch | Listings | Reads | Writes |
+| --- | ---: | ---: | ---: |
+| First | 3 | 6 | 1 |
+| Second, unchanged | 3 | 3 | 1 |
+
+These counts are CloudFileService calls (including reads of absent JSON files);
+provider authentication or folder validation can add transport requests. Open
+always makes one fresh progress read. Shared getters read the local cache; await
+`pullOnLaunch` before using it to restore the setup on a new device. Stats are read
+on demand by `sessions(for:)`, rather than during launch.
 
 Uploads read before writing and compare timestamps; equal timestamps keep remote.
 `CloudFileService` has no conditional write API, so a simultaneous read/write race
 between devices cannot be made transactional. This limitation also applies to the
-shared read/modify/write files planned for PR B.
+shared library read/modify/write file. No Core files are changed here.
 
-PR A implements progress and imports. The remaining `ProgressSyncService` methods
-throw `SyncEngineError.sharedStateNotImplemented` until PR B; wait for PR B before
-replacing the App's mock for the entire protocol.
+`save(_ library:)` queues folder changes; caller-supplied entries for other devices
+are ignored. Each upload re-reads the library and upserts only this device's entry.
+`save(_ settings:)` is the only way settings become pending. The engine never
+consults `syncTypography`; the App decides when to read/apply/save preferences.
+
+Collections use an envelope whose value contains `collections` and `updatedAt`.
+The timestamp is the newest `updatedAt` in a nonempty list. The App must advance a
+member's timestamp when editing/replacing a nonempty list, including removing a
+member. An empty list uses the time of save (advanced past the known list if
+necessary). The whole list replaces the remote list when newer; two devices
+editing collections offline at the same time lose one side. There is no union
+merge, so deletions are preserved.
+
+Markers use an envelope value containing either `marker` or `removedAt`. Removal
+queues a durable tombstone and never deletes the remote file. The later marker
+creation/removal timestamp wins; a removal advances past a known marker timestamp
+if needed. Metadata overrides use their own `updatedAt` with the same last-write
+rule. Launch refreshes both using etags/modified dates.
+
+`append(_ session:)` queues this device's `stats/<bookKey>/<deviceId>.json` and
+rejects sessions attributed to another device. Upload merges with this device's
+existing remote sessions, deduplicating exact values at the persisted millisecond
+date precision so retries do not double-count. `sessions(for:)` lists the book's
+stats directory and reads every device file, returning their sessions plus local
+pending sessions. Missing folders mean no remote sessions; offline returns the
+local cache. No operation writes another device's file. Every per-book file,
+including stats, reserves `identity` and guards newer schemas.

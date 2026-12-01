@@ -102,24 +102,24 @@ struct EngineTests {
         defer { fixture.clean() }
         for key in ["one", "two", "three"] { try await fixture.put(position(key: key)) }
         do { try await fixture.engine("a").pullOnLaunch() }
-        #expect(await fixture.storage.lists.count == 1)
-        #expect(await fixture.storage.reads.count == 3)
+        #expect(await fixture.storage.progressLists.count == 1)
+        #expect(await fixture.storage.progressReads.count == 3)
         await fixture.storage.resetCounts()
         let restarted = try fixture.engine("a")
         try await restarted.pullOnLaunch()
-        #expect(await fixture.storage.lists.count == 1)
-        #expect(await fixture.storage.reads.isEmpty)
+        #expect(await fixture.storage.progressLists.count == 1)
+        #expect(await fixture.storage.progressReads.isEmpty)
         try await fixture.put(position(key: "two", time: 40))
         await fixture.storage.resetCounts()
         try await restarted.pullOnLaunch()
-        #expect(await fixture.storage.reads == [path("two")])
+        #expect(await fixture.storage.progressReads == [path("two")])
     }
 
     @Test func missingProgressFolderIsEmpty() async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
         try await fixture.engine("a").pullOnLaunch()
-        #expect(await fixture.storage.reads.isEmpty)
+        #expect(await fixture.storage.progressReads.isEmpty)
     }
 
     @Test func modifiedDateFallbackAndMissingValidators() async throws {
@@ -131,12 +131,12 @@ struct EngineTests {
         try await a.pullOnLaunch()
         await fixture.storage.resetCounts()
         try await fixture.engine("a").pullOnLaunch()
-        #expect(await fixture.storage.reads.isEmpty)
+        #expect(await fixture.storage.progressReads.isEmpty)
         await fixture.storage.setListingMode(.noValidators)
         try await a.pullOnLaunch()
-        #expect(await fixture.storage.reads.count == 1)
+        #expect(await fixture.storage.progressReads.count == 1)
         try await a.pullOnLaunch()
-        #expect(await fixture.storage.reads.count == 2)
+        #expect(await fixture.storage.progressReads.count == 2)
     }
 
     @Test func futureSchemaGuardWorksEvenWithUnreadablePayload() async throws {
@@ -291,6 +291,8 @@ actor RecordingStorage: CloudFileService {
     var reads: [String] = []
     var lists: [String] = []
     var writes: [String] = []
+    var progressReads: [String] { reads.filter { $0.contains("/progress/") } }
+    var progressLists: [String] { lists.filter { $0.hasSuffix("/progress") } }
     private var shouldPause = false
     private var paused: CheckedContinuation<Void, Never>?
     private var observer: CheckedContinuation<Void, Never>?
