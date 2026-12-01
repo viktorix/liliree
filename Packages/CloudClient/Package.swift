@@ -11,7 +11,7 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Core"),
-        .package(url: "https://github.com/nextcloud/NextcloudKit.git", exact: "7.6.5"),
+        .package(url: "https://github.com/nextcloud/NextcloudKit.git", exact: "7.7.0"),
     ],
     targets: [
         .target(
