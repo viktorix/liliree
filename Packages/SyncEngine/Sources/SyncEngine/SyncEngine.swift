@@ -1,4 +1,236 @@
 import Core
+import Foundation
 
-/// Phase 2 (Codex): `ProgressSyncService` on top of any `CloudFileService`, storing JSON in `/.liliree/`.
-public enum SyncEngine {}
+/// Local-first sync through any Core storage provider.
+///
+/// Create a new engine when the account or configured sync folder changes. Give each
+/// account/folder/device its own `localDirectory` in Application Support; do not share
+/// that directory between live engines. Initialization loads the durable local cache.
+/// Call `pullOnLaunch` on launch, `pullOnOpen` before opening a book, and `flush` on
+/// pause, background, and close. Saves do no networking. Offline flushes return normally
+/// and leave work queued for the next explicit flush; other failures are thrown.
+public actor SyncEngine: ProgressSyncService {
+    let storage: any CloudFileService
+    let configuration: SyncConfiguration
+    let device: DeviceIdentity
+    let localDirectory: URL
+    var records: [String: ProgressRecord]
+    private var flushTask: Task<Void, any Error>?
+
+    /// Flush callers within this two-second window share one awaited push. This is a
+    /// bounded coalescing window: repeated calls do not postpone the upload indefinitely.
+    public static let flushDebounce: Duration = .seconds(2)
+
+    public init(storage: any CloudFileService, configuration: SyncConfiguration,
+                device: DeviceIdentity, localDirectory: URL) throws {
+        self.storage = storage
+        self.configuration = configuration
+        self.device = device
+        self.localDirectory = localDirectory
+        try FileManager.default.createDirectory(at: localDirectory, withIntermediateDirectories: true)
+        let scopeURL = localDirectory.appendingPathComponent("scope.json")
+        let scope = LocalScope(folder: configuration.folderPath, deviceID: device.id)
+        if FileManager.default.fileExists(atPath: scopeURL.path) {
+            guard try SyncJSON.decode(LocalScope.self, from: Data(contentsOf: scopeURL)) == scope else {
+                throw SyncEngineError.localDirectoryScopeMismatch
+            }
+        } else {
+            try SyncJSON.encode(scope).write(to: scopeURL, options: .atomic)
+        }
+        let directory = localDirectory.appendingPathComponent("progress", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var loaded: [String: ProgressRecord] = [:]
+        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        where url.pathExtension == "json" {
+            loaded[url.deletingPathExtension().lastPathComponent] = try SyncJSON.decode(
+                ProgressRecord.self, from: Data(contentsOf: url))
+        }
+        records = loaded
+    }
+
+    public func progress(for bookKey: BookKey) throws -> ReadingProgress? {
+        try validateComponent(bookKey.rawValue)
+        return records[bookKey.rawValue]?.local
+    }
+
+    public func save(_ progress: ReadingProgress) throws {
+        try validateComponent(progress.bookKey.rawValue)
+        var progress = progress
+        if progress.deviceID == nil { progress.deviceID = device.id }
+        var record = records[progress.bookKey.rawValue] ?? ProgressRecord()
+        try SyncEnvelope(value: progress).validateWrite(replacingSchemaVersion: record.remote?.schemaVersion)
+        record.local = progress
+        record.pending = UUID()
+        try persist(record, for: progress.bookKey.rawValue)
+    }
+
+    public func applyImport(_ selection: ImportSelection) throws -> Bool {
+        guard let key = selection.match.book.key else { throw ProgressImportError.missingBookKey }
+        let record = records[key.rawValue]
+        guard let progress = try selection.progressForApply(
+            device: device, local: record?.local, remote: record?.remote?.value, at: .now
+        ) else { return false }
+        // No suspension between checking the selection and durably saving it.
+        try save(progress)
+        return true
+    }
+
+    public func flush() async throws {
+        if let flushTask { return try await flushTask.value }
+        let task = Task {
+            try await Task.sleep(for: Self.flushDebounce)
+            try await self.pushPending()
+        }
+        flushTask = task
+        defer { flushTask = nil }
+        try await task.value
+    }
+
+    func pushPending() async throws {
+        var firstError: (any Error)?
+        // Re-snapshot after each pass, including saves made during an upload.
+        while true {
+            let pending = records.filter { $0.value.pending != nil }
+            guard !pending.isEmpty else { break }
+            for (key, record) in pending.sorted(by: { $0.key < $1.key }) {
+                do { try await pushProgress(key, snapshot: record) }
+                catch CloudError.offline {
+                    if let firstError { throw firstError }
+                    return
+                }
+                catch { if firstError == nil { firstError = error } }
+            }
+            if firstError != nil { break }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func pushProgress(_ key: String, snapshot: ProgressRecord) async throws {
+        guard let local = snapshot.local, let revision = snapshot.pending else { return }
+        let path = remotePath("progress/\(key).json")
+        let bytes = try await readIfPresent(path)
+        let candidate = SyncEnvelope(value: local)
+        // Guard the header before decoding the payload, including unknown future fields.
+        let encoded = try candidate.encodedForWrite(replacing: bytes, using: SyncJSON.encoder())
+        let remote = try bytes.map { try SyncJSON.decode(SyncEnvelope<ReadingProgress>.self, from: $0) }
+        if let remote { try validateProgress(remote.value, key: key) }
+        let winner: SyncEnvelope<ReadingProgress>
+        if local.isNewer(than: remote?.value) {
+            try await storage.writeFile(encoded, to: path)
+            winner = candidate
+        } else {
+            winner = remote!
+        }
+        // Never clear a save made during either network request.
+        var current = records[key] ?? ProgressRecord()
+        current.remote = winner
+        current.fingerprint = nil
+        if current.pending == revision { current.pending = nil }
+        try persist(current, for: key)
+    }
+
+    public func pullOnLaunch() async throws {
+        let items: [CloudItem]
+        do { items = try await storage.listFolder(at: remotePath("progress")) }
+        catch CloudError.notFound {
+            for (key, var record) in records {
+                record.remote = nil
+                record.fingerprint = nil
+                try persist(record, for: key)
+            }
+            return
+        }
+        var firstError: (any Error)?
+        let paths = Set(items.map(\.path))
+        for (key, var record) in records where !paths.contains(remotePath("progress/\(key).json")) {
+            record.remote = nil
+            record.fingerprint = nil
+            try persist(record, for: key)
+        }
+        for item in items where !item.isFolder && item.name.hasSuffix(".json") {
+            let key = String(item.name.dropLast(5))
+            do {
+                try validateComponent(key)
+                guard item.path == remotePath("progress/\(key).json") else { continue }
+                let fingerprint = FileFingerprint(item)
+                if fingerprint.isUsable, records[key]?.fingerprint == fingerprint { continue }
+                guard let bytes = try await readIfPresent(item.path) else { continue }
+                let remote = try SyncJSON.decode(SyncEnvelope<ReadingProgress>.self, from: bytes)
+                try validateProgress(remote.value, key: key)
+                var record = records[key] ?? ProgressRecord()
+                record.remote = remote
+                record.fingerprint = fingerprint
+                if record.local == nil { record.local = remote.value }
+                try persist(record, for: key)
+            } catch { if firstError == nil { firstError = error } }
+        }
+        if let firstError { throw firstError }
+    }
+
+    public func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? {
+        let key = bookKey.rawValue
+        try validateComponent(key)
+        let bytes = try await readIfPresent(remotePath("progress/\(key).json"))
+        let remote = try bytes.map { try SyncJSON.decode(SyncEnvelope<ReadingProgress>.self, from: $0) }
+        if let remote { try validateProgress(remote.value, key: key) }
+        var record = records[key] ?? ProgressRecord()
+        record.remote = remote
+        record.fingerprint = nil
+        let local = record.local
+        if local == nil { record.local = remote?.value }
+        try persist(record, for: key)
+        guard let local, let position = remote?.value,
+              position.deviceID != device.id,
+              position.updatedAt > local.updatedAt,
+              position.percent > local.percent else { return nil }
+        return position
+    }
+
+    func remotePath(_ suffix: String) -> String { configuration.folderPath + "/" + suffix }
+
+    func readIfPresent(_ path: String) async throws -> Data? {
+        do { return try await storage.readFile(at: path) }
+        catch CloudError.notFound { return nil }
+    }
+
+    func persist(_ record: ProgressRecord, for key: String) throws {
+        let url = localDirectory.appendingPathComponent("progress/\(key).json")
+        try SyncJSON.encode(record).write(to: url, options: .atomic)
+        records[key] = record
+    }
+
+    func validateComponent(_ component: String) throws {
+        guard !component.isEmpty, component != ".", component != "..",
+              component.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "-_".unicodeScalars.contains($0) })
+        else { throw SyncEngineError.invalidFileComponent(component) }
+    }
+
+    private func validateProgress(_ progress: ReadingProgress, key: String) throws {
+        guard progress.bookKey.rawValue == key else { throw SyncEngineError.mismatchedBookKey }
+    }
+}
+
+public enum SyncEngineError: Error, Equatable, Sendable {
+    case localDirectoryScopeMismatch
+    case invalidFileComponent(String)
+    case mismatchedBookKey
+    /// These protocol operations arrive in the separate shared-state PR.
+    case sharedStateNotImplemented
+}
+
+// Explicit until PR B replaces these witnesses; never silently drop saves.
+extension SyncEngine {
+    public func library() throws -> SyncedLibrary? { throw SyncEngineError.sharedStateNotImplemented }
+    public func save(_ library: SyncedLibrary) throws { throw SyncEngineError.sharedStateNotImplemented }
+    public func settings() throws -> SyncedReaderSettings? { throw SyncEngineError.sharedStateNotImplemented }
+    public func save(_ settings: SyncedReaderSettings) throws { throw SyncEngineError.sharedStateNotImplemented }
+    public func marker(for bookKey: BookKey) throws -> StopMarker? { throw SyncEngineError.sharedStateNotImplemented }
+    public func save(_ marker: StopMarker) throws { throw SyncEngineError.sharedStateNotImplemented }
+    public func removeMarker(for bookKey: BookKey) throws { throw SyncEngineError.sharedStateNotImplemented }
+    public func metadataOverride(for bookKey: BookKey) throws -> MetadataOverride? { throw SyncEngineError.sharedStateNotImplemented }
+    public func save(_ override: MetadataOverride) throws { throw SyncEngineError.sharedStateNotImplemented }
+    public func sessions(for bookKey: BookKey) throws -> [ReadingSession] { throw SyncEngineError.sharedStateNotImplemented }
+    public func append(_ session: ReadingSession) throws { throw SyncEngineError.sharedStateNotImplemented }
+    public func collections() throws -> [BookCollection] { throw SyncEngineError.sharedStateNotImplemented }
+    public func save(_ collections: [BookCollection]) throws { throw SyncEngineError.sharedStateNotImplemented }
+}
