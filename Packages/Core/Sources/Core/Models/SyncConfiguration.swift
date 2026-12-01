@@ -2,7 +2,7 @@ import Foundation
 
 /// Local configuration supplied to SyncEngine at creation, before it reads the server.
 public struct SyncConfiguration: Hashable, Codable, Sendable {
-    /// A root-relative storage path in CloudFileService form, without a trailing slash except for "/".
+    /// A root-relative storage path in CloudFileService form, without a trailing slash.
     public let folderPath: String
     public var syncTypography: Bool
 
@@ -15,14 +15,12 @@ public struct SyncConfiguration: Hashable, Codable, Sendable {
 
     /// Validates path syntax. Call `validateFolder(using:)` before using this path on storage.
     public init(folderPath: String, syncTypography: Bool = false) throws {
-        let path = folderPath == "/" || !folderPath.hasSuffix("/") ? folderPath : String(folderPath.dropLast())
+        let path = folderPath.hasSuffix("/") ? String(folderPath.dropLast()) : folderPath
         let components = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
-        guard folderPath == "/" || (
-            path.hasPrefix("/") && !components.isEmpty && components.allSatisfy { component in
-                !component.isEmpty && component != "." && component != ".." && !component.contains("\\")
-                    && component.rangeOfCharacter(from: .controlCharacters) == nil
-            }
-        ) else {
+        guard path.hasPrefix("/"), !components.isEmpty, components.allSatisfy({ component in
+            !component.isEmpty && component != "." && component != ".." && !component.contains("\\")
+                && component.rangeOfCharacter(from: .controlCharacters) == nil
+        }) else {
             throw SyncFolderError.invalidPath(path: folderPath)
         }
 
@@ -33,10 +31,6 @@ public struct SyncConfiguration: Hashable, Codable, Sendable {
     /// Checks existing ancestors and the folder itself. A missing suffix can be created when syncing.
     public func validateFolder(using storage: any CloudFileService) async throws {
         var parent = "/"
-        if folderPath == parent {
-            _ = try await storage.listFolder(at: parent)
-            return
-        }
         for component in folderPath.split(separator: "/") {
             let path = parent == "/" ? "/" + component : parent + "/" + component
             let children = try await storage.listFolder(at: parent)

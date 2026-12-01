@@ -46,6 +46,28 @@ import Testing
         #expect(object["syncTypography"] == nil)
     }
 
+    @Test func progressForApplyUsesSourceNameAndDeviceID() throws {
+        let book = try #require(SampleBooks.downloaded.first)
+        let match = ImportPreview.Match(
+            book: book, imported: .init(fileName: book.fileName, percent: 0.5), localIsNewer: false
+        )
+        let selection = ImportSelection(match: match, sourceName: "Another Reader")
+        let device = DeviceIdentity(id: "phone-id", name: "Phone")
+        let progress = try #require(try selection.progressForApply(device: device, local: nil))
+        #expect(progress.deviceName == "Another Reader")
+        #expect(progress.deviceID == device.id)
+    }
+
+    @Test func fontSizeClampsOnMutation() {
+        var settings = SyncedReaderSettings()
+        settings.fontSize = 3.0
+        #expect(settings.fontSize == 2.5)
+        settings.fontSize = 0.1
+        #expect(settings.fontSize == 0.7)
+        settings.fontSize = .nan
+        #expect(settings.fontSize == 1)
+    }
+
     @Test func settingsFallbackForUnknownValuesAndOlderFiles() throws {
         let json = Data(#"{"schemaVersion":0,"font":"future","fontSize":3,"lineSpacing":"wide","margins":"wide","theme":"sepia","defaultReadingMode":"flip","other":true}"#.utf8)
         let settings = try JSONDecoder().decode(SyncedReaderSettings.self, from: json)
@@ -99,13 +121,29 @@ import Testing
         #expect(try roundTrip(configuration) == configuration)
         let older = Data(#"{"folderPath":"/Sync/","extra":true}"#.utf8)
         #expect(try JSONDecoder().decode(SyncConfiguration.self, from: older) == SyncConfiguration(folderPath: "/Sync"))
-        for path in ["", "Books", "//", "/../Books", "/Books/./Sync", "/Books//Sync", "/Books\\Sync", "/Books\n"] {
+        for path in ["", "Books", "/../Books", "/Books/./Sync", "/Books//Sync", "/Books\\Sync", "/Books\n"] {
             #expect(throws: SyncFolderError.invalidPath(path: path)) {
                 try SyncConfiguration(folderPath: path)
             }
         }
         #expect(throws: SyncFolderError.invalidPath(path: "/a/..")) {
             try JSONDecoder().decode(SyncConfiguration.self, from: Data(#"{"folderPath":"/a/.."}"#.utf8))
+        }
+    }
+
+    @Test func rejectsStorageRootAndNormalizesDefaultFolder() throws {
+        for path in ["/", "//"] {
+            #expect(throws: SyncFolderError.invalidPath(path: path)) {
+                try SyncConfiguration(folderPath: path)
+            }
+        }
+        #expect(try SyncConfiguration(folderPath: "/.liliree/").folderPath == "/.liliree")
+    }
+
+    @Test func setupPayloadRejectsStorageRoot() {
+        let payload = Data(#"{"schemaVersion":1,"provider":"nextcloud","serverURL":"https://cloud.example","loginName":"reader","syncFolderPath":"/"}"#.utf8)
+        #expect(throws: SyncFolderError.invalidPath(path: "/")) {
+            try JSONDecoder().decode(DeviceSetupPayload.self, from: payload)
         }
     }
 
@@ -155,6 +193,8 @@ import Testing
         let remote = try #require(try await sync.pullOnOpen(for: key))
         #expect(remote.deviceName == "Viktor's iPad")
         #expect(try await sync.progress(for: key)?.percent == 0.2)
+        try await sync.flush()
+        #expect(try await sync.pullOnOpen(for: key) == remote)
         var accepted = remote
         accepted.updatedAt = remote.updatedAt.addingTimeInterval(1)
         accepted.deviceID = "sample-iphone"
@@ -165,7 +205,7 @@ import Testing
         #expect(try await sync.progress(for: key) == accepted)
     }
 
-    @Test func firstBookOpenRestoresAndOnlyNewerAheadKnownDevicesPrompt() async throws {
+    @Test func bookOpenRestoresAndPromptsForNewerAheadProgressIncludingLegacy() async throws {
         let key = BookKey(rawValue: "sample")
         let local = ReadingProgress(bookKey: key, locator: .init(totalProgression: 0.2), percent: 0.2,
                                     updatedAt: Date(timeIntervalSinceReferenceDate: 10), deviceName: "iPhone", deviceID: "sample-iphone")
@@ -191,7 +231,7 @@ import Testing
         remote.percent = 0.5
         remote.deviceID = nil
         let legacy = MockProgressSyncService(localProgress: [key: local], remoteProgress: [key: remote])
-        #expect(try await legacy.pullOnOpen(for: key) == nil)
+        #expect(try await legacy.pullOnOpen(for: key) == remote)
     }
 
     @Test func folderSettingsRejectEncryptedFoldersDescendantsAndFiles() async throws {
@@ -223,22 +263,50 @@ import Testing
         let preview = try await importer.preview(folder: source, library: library, localProgress: [key: local])
         let match = try #require(preview.matches.first)
         #expect(match.localIsNewer)
+        #expect(preview.sourceName == "Moon+ Reader")
 
-        #expect(await importer.apply([.init(match: match)]) == [.init(bookID: match.id, outcome: .skipped)])
+        #expect(await importer.apply([.init(match: match, sourceName: preview.sourceName)]) == [.init(bookID: match.id, outcome: .skipped)])
         #expect(try await sync.progress(for: key) == local)
 
-        #expect(await importer.apply([.init(match: match, overwriteNewerLocal: true)]) == [.init(bookID: match.id, outcome: .applied)])
+        #expect(await importer.apply([.init(match: match, sourceName: preview.sourceName, overwriteNewerLocal: true)]) == [.init(bookID: match.id, outcome: .applied)])
         let applied = try #require(try await sync.progress(for: key))
         #expect(applied.isNewer(than: local))
         #expect(applied.isNewer(than: remote))
         #expect(applied.deviceName == "Moon+ Reader")
-        #expect(applied.deviceID == nil)
+        #expect(applied.deviceID == "sample-iphone")
         #expect(applied.positionIndex == nil)
         let stored = try JSONDecoder().decode(ReadingProgress.self, from: JSONEncoder().encode(applied))
         #expect(stored.locator.href == "")
         #expect(stored.locator.type == "")
         #expect(stored.locator.locations == .init(totalProgression: 0.42))
         #expect(stored.locator.unresolvedTotalProgression == 0.42)
+    }
+
+    @Test func importedProgressPromptsOnOtherDevice() async throws {
+        let book = try #require(SampleBooks.downloaded.first)
+        let key = try #require(book.key)
+        let phone = DeviceIdentity(id: "phone-id", name: "Phone")
+        let tablet = DeviceIdentity(id: "tablet-id", name: "Tablet")
+        let phoneSync = MockProgressSyncService(device: phone)
+        let importer = MockProgressImporter(sync: phoneSync)
+        let folder = try #require(try await importer.locateSourceFolder())
+        let preview = try await importer.preview(folder: folder, library: [book], localProgress: [:])
+        let match = try #require(preview.matches.first)
+        let results = await importer.apply([.init(match: match, sourceName: preview.sourceName)])
+        #expect(results.map(\.outcome) == [.applied])
+        try await phoneSync.flush()
+        let applied = try #require(try await phoneSync.progress(for: key))
+        let remote = try JSONDecoder().decode(ReadingProgress.self, from: JSONEncoder().encode(applied))
+        let local = ReadingProgress(
+            bookKey: key, locator: .init(totalProgression: 0.1), percent: 0.1,
+            updatedAt: applied.updatedAt.addingTimeInterval(-60), deviceName: tablet.name, deviceID: tablet.id
+        )
+        let tabletSync = MockProgressSyncService(device: tablet, localProgress: [key: local], remoteProgress: [key: remote])
+        let candidate = try #require(try await tabletSync.pullOnOpen(for: key))
+        #expect(candidate == remote)
+        #expect(candidate.deviceID == phone.id)
+        #expect(candidate.deviceName == preview.sourceName)
+        #expect(try await tabletSync.progress(for: key) == local)
     }
 
     @Test func importRechecksLocalProgressAfterPreviewAndReportsFailures() async throws {
@@ -249,11 +317,11 @@ import Testing
         let preview = try await importer.preview(folder: source, library: library, localProgress: [:])
         let match = try #require(preview.matches.first)
         #expect(!match.localIsNewer)
-        #expect(await importer.apply([.init(match: match)]).map(\.outcome) == [.skipped])
+        #expect(await importer.apply([.init(match: match, sourceName: preview.sourceName)]).map(\.outcome) == [.skipped])
 
         var unkeyed = match
         unkeyed.book.key = nil
-        let failed = await importer.apply([.init(match: unkeyed)])
+        let failed = await importer.apply([.init(match: unkeyed, sourceName: preview.sourceName)])
         #expect(failed == [.init(bookID: unkeyed.id, outcome: .failed(message: ProgressImportError.missingBookKey.localizedDescription))])
     }
 }

@@ -20,7 +20,9 @@ public struct SyncedReaderSettings: VersionedSyncFile, Hashable {
 
     public let schemaVersion: Int
     public var font: Font
-    public let fontSize: Double
+    public var fontSize: Double {
+        didSet { fontSize = Self.normalizedFontSize(fontSize) }
+    }
     public var lineSpacing: Spacing
     public var margins: Spacing
     public var theme: Theme

@@ -14,9 +14,14 @@ public protocol ProgressSyncService: Sendable {
     /// Refreshes synced state on launch. Remote progress can seed books without a local resume position.
     func pullOnLaunch() async throws
 
-    /// Refreshes one book before opening it. Returns a prompt candidate only when a known other device's
-    /// progress is newer and further through the book. Keeps the local resume position until the user accepts.
-    /// If no local resume position exists, seeds it from remote progress and returns nil.
+    /// Refreshes one book before opening it. Prompts when a position from another device is newer and further ahead.
+    /// A missing remote device ID counts as another device. An ID equal to the local device ID counts as this device.
+    /// A prompt leaves the local position in place until the user accepts. With no local position, restores
+    /// the remote position and returns nil.
+    ///
+    /// A newer position at or behind the local position leaves the local position in place and returns nil.
+    /// The next local save wins by timestamp. Declining and closing without saving can show the prompt again
+    /// on the next open. Persisting a decline is deferred beyond phase 2.
     func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress?
 
     /// Requests a push of pending changes on pause, background, or close. The service owns debouncing and offline retries.

@@ -1,6 +1,7 @@
 import Foundation
 
-/// A sync file that can read compatible fields from newer JSON. Bump the schema for new persisted fields or enum values.
+/// A sync file that can read compatible fields from newer JSON. Any new persisted field or enum value
+/// requires bumping `supportedSchemaVersion`. Older app versions then refuse to write that file until updated.
 public protocol VersionedSyncFile: Codable, Sendable {
     static var supportedSchemaVersion: Int { get }
     var schemaVersion: Int { get }

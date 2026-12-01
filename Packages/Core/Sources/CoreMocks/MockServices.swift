@@ -118,7 +118,7 @@ public actor MockProgressSyncService: ProgressSyncService {
             progressByKey[bookKey] = remote
             return nil
         }
-        guard let remoteDeviceID = remote.deviceID, remoteDeviceID != device.id,
+        guard remote.deviceID != device.id,
               remote.isNewer(than: local), remote.percent > local.percent else { return nil }
         return remote
     }
@@ -156,6 +156,7 @@ public actor MockProgressSyncService: ProgressSyncService {
         try check()
         let key = selection.match.book.key
         guard let progress = try selection.progressForApply(
+            device: device,
             local: key.flatMap { progressByKey[$0] },
             remote: key.flatMap { remoteProgressByKey[$0] }
         ) else { return false }
@@ -247,7 +248,7 @@ public struct MockProgressImporter: ProgressImporter {
             let localIsNewer = local.map { local in entry.updatedAt.map { local.updatedAt > $0 } ?? true } ?? false
             matches.append(.init(book: book, imported: entry, localIsNewer: localIsNewer))
         }
-        return ImportPreview(matches: matches, unmatched: unmatched)
+        return ImportPreview(sourceName: "Moon+ Reader", matches: matches, unmatched: unmatched)
     }
 
     public func apply(_ selections: [ImportSelection]) async -> [ImportApplyResult] {

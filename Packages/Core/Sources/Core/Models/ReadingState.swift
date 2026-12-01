@@ -14,9 +14,9 @@ public struct ReadingProgress: Hashable, Codable, Sendable {
     /// Position index (EPUB position or PDF page), when known.
     public var positionIndex: Int?
     public var updatedAt: Date
-    /// Human-readable name of the device that wrote this, e.g. "Viktor's iPad".
+    /// Display name of the writing device or the app that supplied an imported position.
     public var deviceName: String
-    /// Missing in legacy files and when the position was imported from another reader.
+    /// ID of the device that wrote or imported this position. Legacy files may omit it.
     public var deviceID: String?
 
     public init(bookKey: BookKey, locator: BookLocator, percent: Double, positionIndex: Int? = nil, updatedAt: Date, deviceName: String, deviceID: String? = nil) {

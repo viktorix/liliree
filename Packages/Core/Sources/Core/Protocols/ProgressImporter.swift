@@ -1,8 +1,8 @@
 import Foundation
 
-/// Reading progress read from another app (Moon+ Reader), before it's matched to a book.
+/// Reading progress from another app, before it is matched to a book.
 public struct ImportedProgress: Hashable, Sendable, Identifiable {
-    /// File name of the book in the other app. Moon+ matches by file name.
+    /// File name of the book as recorded in the source app.
     public var fileName: String
     /// Progress through the whole book, 0...1.
     public var percent: Double
@@ -38,10 +38,13 @@ public struct ImportPreview: Sendable {
         public var id: UUID { book.id }
     }
 
+    /// Display name of the app that supplied the imported progress.
+    public let sourceName: String
     public var matches: [Match]
     public var unmatched: [ImportedProgress]
 
-    public init(matches: [Match], unmatched: [ImportedProgress]) {
+    public init(sourceName: String, matches: [Match], unmatched: [ImportedProgress]) {
+        self.sourceName = sourceName
         self.matches = matches
         self.unmatched = unmatched
     }
@@ -50,16 +53,20 @@ public struct ImportPreview: Sendable {
 /// One selected preview entry and its explicit permission to overwrite newer local progress.
 public struct ImportSelection: Sendable {
     public let match: ImportPreview.Match
+    /// The display name from the import preview.
+    public let sourceName: String
     public let overwriteNewerLocal: Bool
 
-    public init(match: ImportPreview.Match, overwriteNewerLocal: Bool = false) {
+    public init(match: ImportPreview.Match, sourceName: String, overwriteNewerLocal: Bool = false) {
         self.match = match
+        self.sourceName = sourceName
         self.overwriteNewerLocal = overwriteNewerLocal
     }
 
-    /// Builds a write after rechecking local progress at apply time. Pass the latest known remote
-    /// position so the new timestamp wins last-write-wins even under clock skew.
+    /// Builds a write attributed to the applying device ID and the import source name.
+    /// Pass the latest known remote position so the new timestamp wins even under clock skew.
     public func progressForApply(
+        device: DeviceIdentity,
         local: ReadingProgress?,
         remote: ReadingProgress? = nil,
         at applyTime: Date = .now
@@ -81,7 +88,8 @@ public struct ImportSelection: Sendable {
             percent: imported.percent,
             positionIndex: locator.locations.position,
             updatedAt: updatedAt,
-            deviceName: "Moon+ Reader"
+            deviceName: sourceName,
+            deviceID: device.id
         )
     }
 }
