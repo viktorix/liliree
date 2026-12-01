@@ -80,6 +80,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 ### CloudClient
 - Nextcloud app passwords are saved as synchronizable iCloud Keychain items. Existing device-only items still load and can be removed.
 - Sync JSON reads and writes are scoped to the device's configured sync folder. Encrypted folders and their descendants are refused.
+- Folder checks are cached per CloudClient session and cleared on not-found or encryption errors.
 - Cross-device setup and device verification are pending.
 
 ## Phase 3: Progress UX
