@@ -130,7 +130,7 @@ struct EngineTests {
         let a = try fixture.engine("a")
         try await a.pullOnLaunch()
         await fixture.storage.resetCounts()
-        try await a.pullOnLaunch()
+        try await fixture.engine("a").pullOnLaunch()
         #expect(await fixture.storage.reads.isEmpty)
         await fixture.storage.setListingMode(.noValidators)
         try await a.pullOnLaunch()

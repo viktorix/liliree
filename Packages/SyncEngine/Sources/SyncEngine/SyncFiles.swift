@@ -29,10 +29,11 @@ struct ProgressRecord: Codable, Sendable {
 
 struct FileFingerprint: Codable, Equatable, Sendable {
     var etag: String?
-    var modifiedAt: Date?
+    // Compare the same ISO 8601 precision before and after local persistence.
+    var modifiedAt: String?
     init(_ item: CloudItem) {
         etag = item.etag
-        modifiedAt = item.etag == nil ? item.modifiedAt : nil
+        modifiedAt = item.etag == nil ? item.modifiedAt.map(SyncJSON.dateString) : nil
     }
     var isUsable: Bool { etag != nil || modifiedAt != nil }
 }
@@ -44,14 +45,18 @@ struct LocalScope: Codable, Equatable {
 
 enum SyncJSON {
     // Write UTC ISO 8601 with milliseconds; accept fractional or whole seconds.
+    static func dateString(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.string(from: date)
+    }
+
     static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var container = encoder.singleValueContainer()
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            try container.encode(formatter.string(from: date))
+            try container.encode(dateString(date))
         }
         return encoder
     }
