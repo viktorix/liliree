@@ -76,6 +76,12 @@ for package in "${packages[@]}"; do
   only+=("-only-testing:${package}Tests")
 done
 
+# Wait for the simulator to finish booting (CI starts it in the background), so the boot isn't
+# counted as test time.
+echo "::group::Wait for simulator"
+timed "Simulator boot wait" xcrun simctl bootstatus "$sim" -b
+echo "::endgroup::"
+
 echo "::group::Test ${packages[*]}"
 timed "Test" xcodebuild test-without-building "${common[@]}" "${only[@]}"
 echo "::endgroup::"
