@@ -78,7 +78,9 @@ jobs:
 
       - name: Pick simulator
         run: |
+          start=$SECONDS
           SIMULATOR_ID=$(scripts/simulator-id.sh)
+          echo "::notice::Simulator pick took $((SECONDS - start))s"
           echo "SIMULATOR_ID=$SIMULATOR_ID" >> "$GITHUB_ENV"
           # Boot now so it's ready by the time the build finishes. Don't wait for it.
           nohup sh -c "xcrun simctl boot '$SIMULATOR_ID' || true" >/dev/null 2>&1 &
