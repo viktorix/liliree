@@ -84,6 +84,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Cross-device setup and device verification are pending.
 
 ### SyncEngine
+- PR #31 review: local progress/import saves stay durable with newer remote schemas; uploads remain guarded and retry when supported. Offline pulls preserve cached positions. Flush task cleanup runs before completion; README documents background initialization. MobileBuildMCP simulator tests pass.
 - PR A: local-first progress actor, atomic per-book cache and durable pending pushes; offline retry, two-second flush coalescing, read-before-write last write wins, resume prompts, and confirmed imports.
 - Launch lists progress once and reads only changed files, with persisted etag/modified-date fingerprints. Newer-schema per-book envelopes are readable and protected against writes; dates use UTC ISO 8601 with milliseconds.
 - PR B is prepared locally on top of A: library device upserts and launch heartbeat, explicit settings saves, whole-list collection replacement, marker tombstones, metadata last write wins, and additive per-device stats. All saves use the durable queue; B will open only after A merges.

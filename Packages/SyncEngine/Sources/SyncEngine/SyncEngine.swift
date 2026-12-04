@@ -7,8 +7,8 @@ import Foundation
 /// account/folder/device its own `localDirectory` in Application Support; do not share
 /// that directory between live engines. Initialization loads the durable local cache.
 /// Call `pullOnLaunch` on launch, `pullOnOpen` before opening a book, and `flush` on
-/// pause, background, and close. Saves do no networking. Offline flushes return normally
-/// and leave work queued for the next explicit flush; other failures are thrown.
+/// pause, background, and close. Saves do no networking. Offline flushes and pulls return normally;
+/// pulls preserve cached state and flushes leave work queued. Other failures are thrown.
 public actor SyncEngine: ProgressSyncService {
     let storage: any CloudFileService
     let configuration: SyncConfiguration
@@ -65,7 +65,6 @@ public actor SyncEngine: ProgressSyncService {
         var progress = progress
         if progress.deviceID == nil { progress.deviceID = device.id }
         var record = records[progress.bookKey.rawValue] ?? ProgressRecord()
-        try SyncEnvelope(value: progress).validateWrite(replacingSchemaVersion: record.remote?.schemaVersion)
         record.local = progress
         record.pending = UUID()
         try persist(record, for: progress.bookKey.rawValue)
@@ -85,11 +84,11 @@ public actor SyncEngine: ProgressSyncService {
     public func flush() async throws {
         if let flushTask { return try await flushTask.value }
         let task = Task {
+            defer { flushTask = nil }
             try await Task.sleep(for: Self.flushDebounce)
             try await self.pushPending()
         }
         flushTask = task
-        defer { flushTask = nil }
         try await task.value
     }
 
@@ -153,6 +152,7 @@ public actor SyncEngine: ProgressSyncService {
     private func pullProgressOnLaunch() async throws {
         let items: [CloudItem]
         do { items = try await storage.listFolder(at: remotePath("progress")) }
+        catch CloudError.offline { return }
         catch CloudError.notFound {
             for (key, var record) in records {
                 record.remote = nil
@@ -183,7 +183,8 @@ public actor SyncEngine: ProgressSyncService {
                 record.fingerprint = fingerprint
                 if record.local == nil { record.local = remote.value }
                 try persist(record, for: key)
-            } catch { if firstError == nil { firstError = error } }
+            } catch CloudError.offline { return }
+            catch { if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
     }
@@ -191,7 +192,9 @@ public actor SyncEngine: ProgressSyncService {
     public func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? {
         let key = bookKey.rawValue
         try validateComponent(key)
-        let bytes = try await readIfPresent(remotePath("progress/\(key).json"))
+        let bytes: Data?
+        do { bytes = try await readIfPresent(remotePath("progress/\(key).json")) }
+        catch CloudError.offline { return nil }
         let remote = try bytes.map { try SyncJSON.decode(SyncEnvelope<ReadingProgress>.self, from: $0) }
         if let remote { try validateProgress(remote.value, key: key) }
         var record = records[key] ?? ProgressRecord()
