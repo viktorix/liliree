@@ -156,6 +156,7 @@ public actor SyncEngine: ProgressSyncService {
     private func pullProgressOnLaunch() async throws {
         let items: [CloudItem]
         do { items = try await storage.listFolder(at: remotePath("progress")) }
+        catch CloudError.offline { return }
         catch CloudError.notFound {
             for (key, var record) in records {
                 record.remote = nil
