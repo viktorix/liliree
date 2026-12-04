@@ -33,6 +33,7 @@ extension SyncEngine {
         value.devices = shared.library.value?.devices ?? []
         next.library.value = value
         next.library.pending = UUID()
+        next.libraryRestoreOnly = false
         next.libraryFoldersPending = true
         try persistShared(next)
         rootGenerations["library.json"] = UUID()
@@ -234,8 +235,11 @@ extension SyncEngine {
         var next = shared
         guard let bytes else {
             if name == "library.json", next.library.value != nil {
-                next.library.pending = next.library.pending ?? UUID()
-                next.libraryFoldersPending = true
+                if next.library.pending == nil {
+                    next.library.pending = UUID()
+                    next.libraryRestoreOnly = true
+                    next.libraryFoldersPending = true
+                }
             } else if name == "collections.json", next.collections.value != nil {
                 next.collections.pending = next.collections.pending ?? UUID()
             }
@@ -380,12 +384,23 @@ extension SyncEngine {
         let snapshot = shared
         guard let revision = snapshot.library.pending else { return }
         let bytes = try await readIfPresent(remotePath("library.json"))
-        let candidate = snapshot.library.value ?? SyncedLibrary()
-        var value = candidate
-        value.devices = []
-        let encoded = try value.encodedForWrite(replacing: bytes, using: SyncJSON.encoder())
-        let legacy = try bytes.map { try SyncJSON.decode(SyncedLibrary.self, from: $0).devices } ?? []
-        try await storage.writeFile(encoded, to: remotePath("library.json"))
+        // A real save made during the read must be handled with a fresh snapshot.
+        guard shared.library.pending == revision else { return }
+        let value: SyncedLibrary
+        let legacy: [SyncedDevice]
+        if snapshot.libraryRestoreOnly == true, let bytes {
+            // Another device restored/edited it first. Read compatible future
+            // schemas too: adopting a server value never replaces its file.
+            value = try SyncJSON.decode(SyncedLibrary.self, from: bytes)
+            legacy = value.devices
+        } else {
+            var candidate = snapshot.library.value ?? SyncedLibrary()
+            candidate.devices = []
+            let encoded = try candidate.encodedForWrite(replacing: bytes, using: SyncJSON.encoder())
+            legacy = try bytes.map { try SyncJSON.decode(SyncedLibrary.self, from: $0).devices } ?? []
+            try await storage.writeFile(encoded, to: remotePath("library.json"))
+            value = candidate
+        }
         var next = shared
         for entry in legacy {
             if next.legacyDevices == nil { next.legacyDevices = [:] }
@@ -401,6 +416,7 @@ extension SyncEngine {
             cached.devices = shared.library.value?.devices ?? []
             next.library.value = cached
             next.library.pending = nil
+            next.libraryRestoreOnly = false
             next.libraryFoldersPending = false
         }
         try persistShared(next)

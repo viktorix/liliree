@@ -194,8 +194,13 @@ Liliree never erases data on your device because a file is missing from the sync
 folder. It keeps the local copy and, for the library folder list and collections,
 writes the file back on the next sync. Settings come back the next time you change
 them on a device with typography sync on.
+If another device restores or changes library.json first, Liliree keeps that
+version instead of writing its own copy over it.
 
-Collection restoration keeps its original timestamp so a newer list from another
+A library restoration is durably marked restore-only. Flush reads the remote
+file first: it adopts an existing version without writing, or restores the local
+copy if the file is still absent. An explicit library save clears restore-only
+and keeps the usual last-flush-wins behavior. Collection restoration keeps its original timestamp so a newer list from another
 device still wins. Local markers, permanent tombstones, metadata, progress and
 cached reading sessions are also retained when their files disappear. Unreadable
 files preserve local data and surface an error rather than acting as deletions.

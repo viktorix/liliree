@@ -21,13 +21,15 @@ struct CollectionList: Codable, Sendable {
 
 struct SharedState: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
-        case library, libraryFoldersPending, lastSeen, settings, collections, fingerprints, deviceFiles, legacyDevices
+        case library, libraryRestoreOnly, libraryFoldersPending, lastSeen, settings, collections, fingerprints, deviceFiles, legacyDevices
     }
 
     var legacyDevices: [String: SyncedDevice]?
     var deviceFiles: [String: SyncedDevice]?
 
     var library = QueuedValue<SyncedLibrary>()
+    // Optional for caches written before restore-only uploads were distinguished.
+    var libraryRestoreOnly: Bool?
     var libraryFoldersPending = false
     var lastSeen: Date?
     var settings = QueuedValue<SyncedReaderSettings>()
