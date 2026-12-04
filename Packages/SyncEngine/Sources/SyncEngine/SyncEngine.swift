@@ -144,15 +144,18 @@ public actor SyncEngine: ProgressSyncService {
 
     public func pullOnLaunch() async throws {
         var firstError: (any Error)?
-        do { try await pullProgressOnLaunch() } catch { firstError = error }
-        do { try await pullSharedOnLaunch() } catch { if firstError == nil { firstError = error } }
+        do { try await pullProgressOnLaunch() }
+        catch CloudError.offline { return }
+        catch { firstError = error }
+        do { try await pullSharedOnLaunch() }
+        catch CloudError.offline { if let firstError { throw firstError }; return }
+        catch { if firstError == nil { firstError = error } }
         if let firstError { throw firstError }
     }
 
     private func pullProgressOnLaunch() async throws {
         let items: [CloudItem]
         do { items = try await storage.listFolder(at: remotePath("progress")) }
-        catch CloudError.offline { return }
         catch CloudError.notFound {
             for (key, var record) in records {
                 record.remote = nil
@@ -183,7 +186,10 @@ public actor SyncEngine: ProgressSyncService {
                 record.fingerprint = fingerprint
                 if record.local == nil { record.local = remote.value }
                 try persist(record, for: key)
-            } catch CloudError.offline { return }
+            } catch CloudError.offline {
+                if let firstError { throw firstError }
+                throw CloudError.offline
+            }
             catch { if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }

@@ -235,12 +235,14 @@ struct EngineTests {
         try await fixture.put(position(time: 30, device: "b"))
         try await a.pullOnLaunch()
         try await a.save(position(percent: 0.2, time: 20))
+        let sharedBefore = try SyncJSON.encode(await a.shared)
         let before = try SyncJSON.encode(await a.records["book"])
         await fixture.mock.setFailure(.offline)
         #expect(try await a.pullOnOpen(for: BookKey(rawValue: "book")) == nil)
         #expect(try await a.progress(for: BookKey(rawValue: "book"))?.percent == 0.2)
         #expect(try SyncJSON.encode(await a.records["book"]) == before)
         try await a.pullOnLaunch()
+        #expect(try SyncJSON.encode(await a.shared) == sharedBefore)
         #expect(try SyncJSON.encode(await a.records["book"]) == before)
     }
 
