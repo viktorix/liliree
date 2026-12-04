@@ -105,6 +105,15 @@ struct LaunchStateTests {
         let a = try fixture.engine("a")
         try await a.pullOnLaunch()
         #expect(await a.library()?.devices.contains(legacy) == true)
+        let learned = SyncedDevice(identity: .init(id: "old", name: "Learned"),
+            lastSeen: Date(timeIntervalSince1970: 15))
+        await fixture.mock.addFile("/.liliree/library.json",
+            data: try SyncJSON.encode(SyncedLibrary(folders: ["/Books"], devices: [learned])))
+        try await a.pullOnLaunch()
+        await fixture.mock.addFile("/.liliree/library.json",
+            data: try SyncJSON.encode(SyncedLibrary(folders: ["/Books"], devices: [legacy])))
+        try await a.pullOnLaunch()
+        #expect(await a.library()?.devices.contains(learned) == true)
         await fixture.mock.addFile("/.liliree/devices/old.json", data: try SyncJSON.encode(newer))
         try await a.pullOnLaunch()
         #expect(await a.library()?.devices.contains(newer) == true)

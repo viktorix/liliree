@@ -13,7 +13,11 @@ extension SyncEngine {
 
     private func assembledDevices() -> [SyncedDevice] {
         var devices = shared.legacyDevices ?? [:]
-        for entry in shared.library.value?.devices ?? [] { devices[entry.id] = entry }
+        for entry in shared.library.value?.devices ?? [] {
+            if devices[entry.id] == nil || entry.lastSeen > devices[entry.id]!.lastSeen {
+                devices[entry.id] = entry
+            }
+        }
         for entry in (shared.deviceFiles ?? [:]).values {
             if devices[entry.id] == nil || entry.lastSeen >= devices[entry.id]!.lastSeen {
                 devices[entry.id] = entry
