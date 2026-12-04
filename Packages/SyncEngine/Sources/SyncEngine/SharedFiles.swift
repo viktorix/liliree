@@ -15,12 +15,15 @@ struct MarkerState: Codable, Sendable {
 
 struct CollectionList: Codable, Sendable {
     var collections: [BookCollection]
-    // Nonempty lists use their newest member's updatedAt. An empty replacement
-    // needs its own timestamp so deleting the last collection can sync.
+    // Time this list was saved, independent of member timestamps.
     var updatedAt: Date
 }
 
 struct SharedState: Codable, Sendable {
+    enum CodingKeys: String, CodingKey {
+        case library, libraryFoldersPending, lastSeen, settings, collections, fingerprints
+    }
+
     var library = QueuedValue<SyncedLibrary>()
     var libraryFoldersPending = false
     var lastSeen: Date?

@@ -169,7 +169,7 @@ struct SharedStateTests {
         #expect(await fixture.storage.writes.count == 2)
     }
 
-    @Test func newerLibraryAndSettingsReadCompatibleFieldsAndRefuseSaves() async throws {
+    @Test func newerLibraryAndSettingsReadCompatibleFieldsAndRefuseUploads() async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
         let a = try fixture.engine("a")
@@ -179,8 +179,9 @@ struct SharedStateTests {
         #expect(await a.library()?.folders == ["/Future"])
         #expect(await a.settings()?.theme == .dark)
         #expect(await a.settings()?.font == .system)
-        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.save(SyncedLibrary()) }
-        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.save(SyncedReaderSettings()) }
+        try await a.save(SyncedLibrary())
+        try await a.save(SyncedReaderSettings())
+        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.flush() }
         #expect(await fixture.storage.writes.isEmpty)
     }
 
@@ -253,13 +254,129 @@ struct SharedStateTests {
         #expect(try await fixture.mock.readFile(at: "/.liliree/" + suffix) == bytes)
     }
 
+    @Test(arguments: ["markers", "metadata", "stats", "collections"])
+    func futureSchemaSavesLocallyThenUploadsAfterRecovery(_ kind: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let a = try fixture.engine("a")
+        let key = BookKey(rawValue: "book")
+        let marker = StopMarker(bookKey: key, locator: .init(totalProgression: 0), createdAt: .now)
+        let metadata = MetadataOverride(bookKey: key, title: "Local", updatedAt: .now)
+        let collection = BookCollection(name: "Local", updatedAt: .now)
+        let suffix: String
+        let supported: Data
+        switch kind {
+        case "markers":
+            suffix = "markers/book.json"
+            supported = try SyncJSON.encode(SyncEnvelope(value: MarkerState(marker: StopMarker(bookKey: key, locator: .init(totalProgression: 0), createdAt: .distantPast))))
+        case "metadata":
+            suffix = "metadata/book.json"
+            supported = try SyncJSON.encode(SyncEnvelope(value: MetadataOverride(bookKey: key, title: "Old", updatedAt: .distantPast)))
+        case "stats":
+            suffix = "stats/book/a.json"
+            supported = try SyncJSON.encode(SyncEnvelope(value: [ReadingSession]()))
+        default:
+            suffix = "collections.json"
+            supported = try SyncJSON.encode(SyncEnvelope(value: CollectionList(collections: [], updatedAt: .distantPast)))
+        }
+        var json = try #require(JSONSerialization.jsonObject(with: supported) as? [String: Any])
+        json["schemaVersion"] = 2
+        await fixture.mock.addFile("/.liliree/" + suffix, data: try JSONSerialization.data(withJSONObject: json))
+        try await a.pullOnLaunch()
+        if kind == "stats" { _ = try await a.sessions(for: key) }
+        switch kind {
+        case "markers":
+            try await a.save(marker)
+            #expect(try await a.marker(for: key) == marker)
+        case "metadata":
+            try await a.save(metadata)
+            #expect(try await a.metadataOverride(for: key) == metadata)
+        case "stats":
+            try await a.append(session("a"))
+            #expect(try await a.sessions(for: key).count == 1)
+        default:
+            try await a.save([collection])
+            #expect(await a.collections() == [collection])
+        }
+        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.flush() }
+        let state = await a.shared
+        switch kind {
+        case "markers": #expect(state.markers["book"]?.pending != nil)
+        case "metadata": #expect(state.metadata["book"]?.pending != nil)
+        case "stats": #expect(state.stats["book/a"]?.pending != nil)
+        default: #expect(state.collections.pending != nil)
+        }
+        await fixture.mock.addFile("/.liliree/" + suffix, data: supported)
+        let restarted = try fixture.engine("a")
+        await fixture.storage.resetCounts()
+        try await restarted.flush()
+        #expect(await fixture.storage.writes.contains("/.liliree/" + suffix))
+    }
+
+    @Test func collectionDeletionAndBookRemovalUseSaveTime() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let a = try fixture.engine("a"), b = try fixture.engine("b")
+        let older = BookCollection(name: "Older", updatedAt: Date(timeIntervalSince1970: 10))
+        var newer = BookCollection(name: "Newer", bookKeys: [.init(rawValue: "book")], updatedAt: Date(timeIntervalSince1970: 20))
+        try await a.save([older, newer])
+        try await a.flush()
+        try await b.pullOnLaunch()
+        try await a.save([newer])
+        try await a.flush()
+        try await b.pullOnLaunch()
+        try await b.pullOnLaunch()
+        #expect(await b.collections() == [newer])
+        newer.bookKeys = []
+        try await a.save([newer])
+        try await a.flush()
+        try await b.pullOnLaunch()
+        #expect(await b.collections() == [newer])
+    }
+
+    @Test func rapidCollectionSavesAdvancePersistedMilliseconds() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let a = try fixture.engine("a")
+        var previous = Date.distantPast
+        for _ in 0..<20 {
+            try await a.save([BookCollection]())
+            let decoded = try SyncJSON.decode(SharedState.self, from: Data(contentsOf: fixture.directory.appendingPathComponent("a/shared.json")))
+            let timestamp = try #require(decoded.collections.value?.value.updatedAt)
+            #expect(timestamp > previous)
+            previous = timestamp
+        }
+    }
+
+    @Test func appendOnlyRewritesItsBookFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let a = try fixture.engine("a")
+        var other = session("a")
+        other.bookKey = .init(rawValue: "other")
+        try await a.append(other)
+        let file = fixture.directory.appendingPathComponent("a/stats/other.json")
+        let sentinel = Date(timeIntervalSince1970: 100)
+        try FileManager.default.setAttributes([.modificationDate: sentinel], ofItemAtPath: file.path)
+        try await a.append(session("a"))
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date == sentinel)
+        let header = try SyncJSON.encode(await a.shared)
+        #expect(!String(decoding: header, as: UTF8.self).contains("activeDuration"))
+        let restarted = try fixture.engine("a")
+        await fixture.mock.setFailure(.offline)
+        #expect(try await restarted.sessions(for: other.bookKey).count == 1)
+        #expect(try await restarted.sessions(for: .init(rawValue: "book")).count == 1)
+    }
+
     @Test func launchCountsIncludeHeartbeatAndSharedFiles() async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
         for key in ["one", "two", "three"] { try await fixture.put(position(key: key)) }
+        await fixture.mock.addFile("/.liliree/markers/one.json", data: try SyncJSON.encode(SyncEnvelope(value: MarkerState(marker: StopMarker(bookKey: .init(rawValue: "one"), locator: .init(totalProgression: 0), createdAt: .now)))))
+        await fixture.mock.addFile("/.liliree/metadata/two.json", data: try SyncJSON.encode(SyncEnvelope(value: MetadataOverride(bookKey: .init(rawValue: "two"), title: "Title", updatedAt: .now))))
         do { try await fixture.engine("a").pullOnLaunch() }
         #expect(await fixture.storage.lists.count == 3) // progress, markers, metadata
-        #expect(await fixture.storage.reads.count == 6) // progress x3, library, settings, collections
+        #expect(await fixture.storage.reads.count == 8) // progress x3, library, settings, collections
         #expect(await fixture.storage.writes.count == 1) // library heartbeat
         await fixture.storage.resetCounts()
         try await fixture.engine("a").pullOnLaunch()

@@ -53,6 +53,25 @@ public actor SyncEngine: ProgressSyncService {
         } else {
             shared = SharedState()
         }
+        // Eagerly load durable per-book records, including pending queue revisions.
+        for kind in ["markers", "metadata", "stats"] {
+            let directory = localDirectory.appendingPathComponent(kind, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where url.pathExtension == "json" {
+                let key = url.deletingPathExtension().lastPathComponent
+                let bytes = try Data(contentsOf: url)
+                switch kind {
+                case "markers":
+                    shared.markers[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<MarkerState>>.self, from: bytes)
+                case "metadata":
+                    shared.metadata[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<MetadataOverride>>.self, from: bytes)
+                default:
+                    let records = try SyncJSON.decode([String: QueuedValue<SyncEnvelope<[ReadingSession]>>].self, from: bytes)
+                    shared.stats.merge(records) { _, new in new }
+                }
+            }
+        }
     }
 
     public func progress(for bookKey: BookKey) throws -> ReadingProgress? {
@@ -156,7 +175,6 @@ public actor SyncEngine: ProgressSyncService {
     private func pullProgressOnLaunch() async throws {
         let items: [CloudItem]
         do { items = try await storage.listFolder(at: remotePath("progress")) }
-        catch CloudError.offline { return }
         catch CloudError.notFound {
             for (key, var record) in records {
                 record.remote = nil

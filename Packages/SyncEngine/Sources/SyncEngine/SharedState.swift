@@ -5,7 +5,6 @@ extension SyncEngine {
     public func library() -> SyncedLibrary? { shared.library.value }
 
     public func save(_ library: SyncedLibrary) throws {
-        try library.validateWrite(replacingSchemaVersion: shared.library.remoteSchemaVersion)
         var next = shared
         // The device list supplied by the caller is never authoritative for other devices.
         var value = library
@@ -20,7 +19,6 @@ extension SyncEngine {
     public func settings() -> SyncedReaderSettings? { shared.settings.value }
 
     public func save(_ settings: SyncedReaderSettings) throws {
-        try settings.validateWrite(replacingSchemaVersion: shared.settings.remoteSchemaVersion)
         var next = shared
         next.settings.value = settings
         next.settings.pending = UUID()
@@ -29,13 +27,10 @@ extension SyncEngine {
 
     public func collections() -> [BookCollection] { shared.collections.value?.value.collections ?? [] }
 
-    /// Whole-file last-write-wins by the list's newest updatedAt. Concurrent offline
-    /// edits lose one device's entire list. Empty replacements use the time of save.
+    /// Whole-file last-write-wins by save time. Concurrent offline edits lose one list.
     public func save(_ collections: [BookCollection]) throws {
-        let timestamp = collections.map(\.updatedAt).max()
-            ?? max(.now, (shared.collections.value?.value.updatedAt ?? .distantPast).addingTimeInterval(0.001))
+        let timestamp = max(.now, (shared.collections.value?.value.updatedAt ?? .distantPast).addingTimeInterval(0.001))
         let envelope = SyncEnvelope(value: CollectionList(collections: collections, updatedAt: timestamp))
-        try envelope.validateWrite(replacingSchemaVersion: shared.collections.remoteSchemaVersion)
         var next = shared
         next.collections.value = envelope
         next.collections.pending = UUID()
@@ -61,11 +56,10 @@ extension SyncEngine {
         var next = shared
         var record = next.markers[key.rawValue] ?? .init()
         let envelope = SyncEnvelope(value: value)
-        try envelope.validateWrite(replacingSchemaVersion: record.remoteSchemaVersion)
         record.value = envelope
         record.pending = UUID()
         next.markers[key.rawValue] = record
-        try persistShared(next)
+        try persistShared(next, bookFile: "markers/" + key.rawValue)
     }
 
     public func metadataOverride(for bookKey: BookKey) throws -> MetadataOverride? {
@@ -79,11 +73,10 @@ extension SyncEngine {
         var next = shared
         var record = next.metadata[key] ?? .init()
         let envelope = SyncEnvelope(value: override)
-        try envelope.validateWrite(replacingSchemaVersion: record.remoteSchemaVersion)
         record.value = envelope
         record.pending = UUID()
         next.metadata[key] = record
-        try persistShared(next)
+        try persistShared(next, bookFile: "metadata/" + key)
     }
 
     /// Appends locally and queues only this device's file. Exact duplicate sessions
@@ -100,11 +93,10 @@ extension SyncEngine {
         var sessions = record.value?.value ?? []
         if !sessions.contains(session) { sessions.append(session) }
         let envelope = SyncEnvelope(value: sessions)
-        try envelope.validateWrite(replacingSchemaVersion: record.remoteSchemaVersion)
         record.value = envelope
         record.pending = UUID()
         next.stats[key] = record
-        try persistShared(next)
+        try persistShared(next, bookFile: "stats/" + session.bookKey.rawValue)
     }
 
     /// Lists and reads every device's file fresh. Missing folders mean no remote
@@ -138,7 +130,7 @@ extension SyncEngine {
                     record.value = SyncEnvelope(value: mergedSessions(envelope.value, record.value?.value ?? []))
                 }
                 next.stats[key] = record
-                try persistShared(next)
+                try persistShared(next, bookFile: "stats/" + book)
             }
         } catch CloudError.offline { return cachedSessions(book) }
         return cachedSessions(book)
@@ -156,11 +148,27 @@ extension SyncEngine {
             && record.pending == nil && !paths.contains(remotePath("stats/\(key).json")) {
             next.stats[key] = nil
         }
-        try persistShared(next)
+        try persistShared(next, bookFile: "stats/" + book)
     }
 
-    func persistShared(_ next: SharedState) throws {
-        try SyncJSON.encode(next).write(to: localDirectory.appendingPathComponent("shared.json"), options: .atomic)
+    func persistShared(_ next: SharedState, bookFile: String? = nil) throws {
+        if let bookFile {
+            let parts = bookFile.split(separator: "/")
+            let kind = String(parts[0]), key = String(parts[1])
+            try validateComponent(key)
+            let bytes: Data
+            switch kind {
+            case "markers": bytes = try SyncJSON.encode(next.markers[key])
+            case "metadata": bytes = try SyncJSON.encode(next.metadata[key])
+            default:
+                bytes = try SyncJSON.encode(next.stats.filter { $0.key.hasPrefix(key + "/") })
+            }
+            try bytes.write(to: localDirectory.appendingPathComponent(bookFile + ".json"), options: .atomic)
+        }
+        let bytes = try SyncJSON.encode(next)
+        if bytes != (try SyncJSON.encode(shared)) {
+            try bytes.write(to: localDirectory.appendingPathComponent("shared.json"), options: .atomic)
+        }
         shared = next
     }
 
@@ -240,7 +248,7 @@ extension SyncEngine {
                     next.metadata[key] = record
                 }
                 next.fingerprints[file.path] = fingerprint
-                try persistShared(next)
+                try persistShared(next, bookFile: kind + "/" + key)
             } catch { if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
@@ -359,7 +367,7 @@ extension SyncEngine {
         next.markers[key]?.remoteSchemaVersion = winner.schemaVersion
         if next.markers[key]?.pending == revision { next.markers[key]?.value = winner; next.markers[key]?.pending = nil }
         next.fingerprints[path] = nil
-        try persistShared(next)
+        try persistShared(next, bookFile: "markers/" + key)
     }
 
     private func pushMetadata(_ key: String) async throws {
@@ -378,7 +386,7 @@ extension SyncEngine {
         next.metadata[key]?.remoteSchemaVersion = winner.schemaVersion
         if next.metadata[key]?.pending == revision { next.metadata[key]?.value = winner; next.metadata[key]?.pending = nil }
         next.fingerprints[path] = nil
-        try persistShared(next)
+        try persistShared(next, bookFile: "metadata/" + key)
     }
 
     private func pushStats(_ key: String) async throws {
@@ -398,7 +406,7 @@ extension SyncEngine {
         var next = shared
         next.stats[key]?.remoteSchemaVersion = merged.schemaVersion
         if next.stats[key]?.pending == revision { next.stats[key]?.value = merged; next.stats[key]?.pending = nil }
-        try persistShared(next)
+        try persistShared(next, bookFile: "stats/" + String(parts[0]))
     }
 
     private func mergedSessions(_ remote: [ReadingSession], _ local: [ReadingSession]) -> [ReadingSession] {

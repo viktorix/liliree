@@ -84,13 +84,13 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Cross-device setup and device verification are pending.
 
 ### SyncEngine
-- PR #31 review: local progress/import saves stay durable with newer remote schemas; uploads remain guarded and retry when supported. Offline pulls preserve cached positions. Flush task cleanup runs before completion; README documents background initialization. MobileBuildMCP simulator tests pass.
-- PR A: local-first progress actor, atomic per-book cache and durable pending pushes; offline retry, two-second flush coalescing, read-before-write last write wins, resume prompts, and confirmed imports.
-- Launch lists progress once and reads only changed files, with persisted etag/modified-date fingerprints. Newer-schema per-book envelopes are readable and protected against writes; dates use UTC ISO 8601 with milliseconds.
-- PR B also stops an offline launch before queuing the shared heartbeat, preserving shared state; the offline regression checks both caches.
-- PR B is prepared locally on top of A: library device upserts and launch heartbeat, explicit settings saves, whole-list collection replacement, marker tombstones, metadata last write wins, and additive per-device stats. All saves use the durable queue; B will open only after A merges.
-- Re-link identity is reserved as null: Core must later supply BookIdentity. CloudFileService has no conditional write API, so simultaneous remote read/write races cannot be transactional. App integration should wait for B.
-- MobileBuildMCP simulator build and all 27 tests pass, including two-device shared-state conflicts, tombstones, stats, offline restart, newer-schema guards, timestamp precision, and concurrent saves. Complete launch with three progress books and no markers/metadata: first = 3 lists + 6 reads + 1 heartbeat write; unchanged second = 3 lists + 3 reads + 1 heartbeat write.
+- PR A merged in #31: durable local-first progress, offline pulls/flushes, schema-guarded uploads, resume prompts and confirmed imports.
+- PR B: library device upserts and launch heartbeat, explicit settings saves, whole-list collections, marker tombstones, metadata last write wins and additive per-device stats.
+- All shared saves persist and queue despite newer remote schemas; upload guards retain pending work. Collections advance the list save timestamp by at least one millisecond so deletions sync.
+- Local marker, metadata and stats caches use atomic per-book files, eagerly loaded at init. shared.json holds only library, settings, collections, lastSeen and fingerprints. App should initialize off the main thread.
+- Re-link identity remains null pending a Core contract. Settings use last-flush-wins without a timestamp; launch writes one heartbeat. CloudFileService has no conditional writes, so concurrent remote writes can race.
+- MobileBuildMCP simulator build and all 33 SyncEngine tests pass, including schema recovery, collection deletions, rapid saves and per-book file isolation.
+- Launch with 3 progress books, 1 marker and 1 metadata override: first = 3 lists + 8 reads + 1 heartbeat write; unchanged second = 3 lists + 3 reads + 1 heartbeat write.
 
 ## Phase 3: Progress UX
 

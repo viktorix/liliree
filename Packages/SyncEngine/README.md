@@ -32,7 +32,7 @@ connectivity returns. Other errors throw and keep failed entries queued, while
 independent books can still upload. A process killed before flushing loses no saved
 position or pending flag. Each book's local position, remote cache, listing
 fingerprint, and queue revision live in one atomically replaced JSON record. Shared
-state and its queue revisions use an atomically replaced `shared.json` locally.
+state uses the atomic local files described below.
 
 Remote progress is `<syncFolder>/progress/<bookKey>.json`:
 
@@ -57,11 +57,11 @@ on every launch. These are the progress-only counts. The complete launch also re
 `metadata/`, and reads any new/changed per-book files there. It writes one library
 heartbeat with this device's current `lastSeen`, preserving remote folders unless
 `save(_ library:)` explicitly queued a folder change. For three progress books and
-no marker/metadata files:
+one marker and one metadata override:
 
 | Launch | Listings | Reads | Writes |
 | --- | ---: | ---: | ---: |
-| First | 3 | 6 | 1 |
+| First | 3 | 8 | 1 |
 | Second, unchanged | 3 | 3 | 1 |
 
 These counts are CloudFileService calls (including reads of absent JSON files);
@@ -79,12 +79,13 @@ shared library read/modify/write file. No Core files are changed here.
 are ignored. Each upload re-reads the library and upserts only this device's entry.
 `save(_ settings:)` is the only way settings become pending. The engine never
 consults `syncTypography`; the App decides when to read/apply/save preferences.
+Settings have no timestamp: the last device to flush wins in phase 2.
 
 Collections use an envelope whose value contains `collections` and `updatedAt`.
-The timestamp is the newest `updatedAt` in a nonempty list. The App must advance a
-member's timestamp when editing/replacing a nonempty list, including removing a
-member. An empty list uses the time of save (advanced past the known list if
-necessary). The whole list replaces the remote list when newer; two devices
+Each save stamps the list with the later of the current time or the previous list
+timestamp plus one millisecond, independent of member timestamps. Deleting a
+collection or removing a book therefore advances the list timestamp automatically.
+The whole list replaces the remote list when newer; two devices
 editing collections offline at the same time lose one side. There is no union
 merge, so deletions are preserved.
 
@@ -102,3 +103,28 @@ stats directory and reads every device file, returning their sessions plus local
 pending sessions. Missing folders mean no remote sessions; offline returns the
 local cache. No operation writes another device's file. Every per-book file,
 including stats, reserves `identity` and guards newer schemas.
+
+
+Local storage under `localDirectory`:
+
+```text
+scope.json                  Sync folder/device scope (App isolates accounts)
+shared.json                 Library, settings, collections, lastSeen, fingerprints
+progress/<bookKey>.json      Local position, remote cache, fingerprint, queue revision
+markers/<bookKey>.json       Marker/tombstone, remote schema, queue revision
+metadata/<bookKey>.json      Metadata override, remote schema, queue revision
+stats/<bookKey>.json         Cached session records by book/device, queue revisions
+```
+
+Initialization eagerly loads all these per-book JSON records. Construct the engine
+off the main thread. Per-book writes replace only the affected book's file
+atomically; session appends do not rewrite another book or serialize all sessions
+into `shared.json`. Stats files contain cached records for all known devices for
+that book; remote stats remain one file per device. This is PR B's initial local
+layout; no released shared-state cache requires migration.
+
+Every shared-state save persists locally and queues without checking the remote
+schema. Uploads check the latest remote header, throw `SyncSchemaError` for a
+newer schema and leave the record pending until a supported remote file is
+available. This applies to library, settings, collections, markers, metadata and
+sessions, including marker removal.
