@@ -13,9 +13,16 @@ public protocol ProgressSyncService: Sendable {
     /// Keys with synced data matching this identity, excluding its own key. Match by nonempty
     /// Nextcloud file ID, then EPUB identifier, then file name; sort best match first, then
     /// newest progress (missing progress last). Ties may use key order for determinism.
-    /// The App automatically relinks file ID/EPUB matches and asks for file-name-only matches,
-    /// because different books can share a name. Multiple matches remain candidates for the App.
+    /// The App relinks automatically only when the top candidate is `.nextcloudFileID` or
+    /// `.epubIdentifier`, no other candidate has that same match level, and `newKey` (identity.key)
+    /// has no synced data: no local or remote progress, marker, removal, metadata, or sessions
+    /// (check `hasSyncedData(for:)`). Otherwise the App asks, showing each candidate's file name
+    /// and position: "Continue from 42% (Earlier edition.epub)?" The user can pick one or none.
     func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate]
+
+    /// True if the key has local or remote progress, a marker or removal, metadata, or sessions.
+    /// Identity registration alone does not count as synced data.
+    func hasSyncedData(for bookKey: BookKey) async throws -> Bool
 
     /// Copies previousKey's synced data forward without changing or deleting its files.
     /// New-key progress, markers (including removals), and metadata use last write wins;
@@ -83,12 +90,15 @@ public struct RelinkCandidate: Hashable, Sendable {
     }
 
     public var previousKey: BookKey
+    /// The previous key's registered file name, for candidate confirmation.
+    public var fileName: String
     public var match: Match
     /// The previous key's latest position, for a "Continue from 42%?" prompt.
     public var progress: ReadingProgress?
 
-    public init(previousKey: BookKey, match: Match, progress: ReadingProgress? = nil) {
+    public init(previousKey: BookKey, fileName: String, match: Match, progress: ReadingProgress? = nil) {
         self.previousKey = previousKey
+        self.fileName = fileName
         self.match = match
         self.progress = progress
     }

@@ -96,8 +96,17 @@ public actor MockProgressSyncService: ProgressSyncService {
         )
     }
 
-    /// Preview query: use the first sample book's identity to get automatic and confirmation flows.
+    /// A unique EPUB match for the first sample book, plus a weaker file-name candidate.
     public static func relinkPreview() -> MockProgressSyncService {
+        makeRelinkPreview(ambiguous: false)
+    }
+
+    /// Two EPUB matches for the first sample book, requiring the App to ask which one to use.
+    public static func ambiguousRelinkPreview() -> MockProgressSyncService {
+        makeRelinkPreview(ambiguous: true)
+    }
+
+    private static func makeRelinkPreview(ambiguous: Bool) -> MockProgressSyncService {
         guard let book = SampleBooks.downloaded.first, let key = book.key else {
             preconditionFailure("Missing sample EPUB key")
         }
@@ -112,7 +121,7 @@ public actor MockProgressSyncService: ProgressSyncService {
         ], identities: [
             .init(key: key, epubIdentifier: book.epubIdentifier, fileName: book.fileName),
             .init(key: oldEPUB, epubIdentifier: book.epubIdentifier, fileName: "Earlier edition.epub"),
-            .init(key: oldName, fileName: book.fileName)
+            .init(key: oldName, epubIdentifier: ambiguous ? book.epubIdentifier : nil, fileName: book.fileName)
         ])
     }
 
@@ -131,10 +140,8 @@ public actor MockProgressSyncService: ProgressSyncService {
 
     public func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate] {
         try check()
-        let dataKeys = Set(progressByKey.keys).union(remoteProgressByKey.keys).union(markers.keys)
-            .union(markerRemovals.keys).union(overrides.keys).union(sessionsByKey.keys)
         return identitiesByKey.compactMap { key, previous -> RelinkCandidate? in
-            guard key != identity.key, dataKeys.contains(key) else { return nil }
+            guard key != identity.key, containsSyncedData(for: key) else { return nil }
             let match: RelinkCandidate.Match
             if let id = identity.nextcloudFileID, !id.isEmpty, id == previous.nextcloudFileID {
                 match = .nextcloudFileID
@@ -143,7 +150,7 @@ public actor MockProgressSyncService: ProgressSyncService {
             } else if !identity.fileName.isEmpty, identity.fileName == previous.fileName {
                 match = .fileName
             } else { return nil }
-            return .init(previousKey: key, match: match, progress: latestProgress(for: key))
+            return .init(previousKey: key, fileName: previous.fileName, match: match, progress: latestProgress(for: key))
         }.sorted {
             if $0.match != $1.match { return $0.match > $1.match }
             switch ($0.progress?.updatedAt, $1.progress?.updatedAt) {
@@ -153,6 +160,17 @@ public actor MockProgressSyncService: ProgressSyncService {
             default: return $0.previousKey.rawValue < $1.previousKey.rawValue
             }
         }
+    }
+
+    public func hasSyncedData(for bookKey: BookKey) async throws -> Bool {
+        try check()
+        return containsSyncedData(for: bookKey)
+    }
+
+    private func containsSyncedData(for bookKey: BookKey) -> Bool {
+        progressByKey[bookKey] != nil || remoteProgressByKey[bookKey] != nil
+            || markers[bookKey] != nil || markerRemovals[bookKey] != nil
+            || overrides[bookKey] != nil || !sessionsByKey[bookKey, default: []].isEmpty
     }
 
     public func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {

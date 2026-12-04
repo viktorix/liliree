@@ -245,6 +245,10 @@ public actor SyncEngine: ProgressSyncService {
         throw SyncEngineError.relinkNotImplemented
     }
 
+    public func hasSyncedData(for bookKey: BookKey) async throws -> Bool {
+        throw SyncEngineError.relinkNotImplemented
+    }
+
     public func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {
         throw SyncEngineError.relinkNotImplemented
     }

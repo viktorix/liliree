@@ -89,6 +89,7 @@ import Testing
         let candidates = try await sync.relinkCandidates(for: target)
         #expect(candidates.map(\.previousKey) == [key("file-id"), key("epub-new"), key("epub-old"), key("name")])
         #expect(candidates.map(\.match) == [.nextcloudFileID, .epubIdentifier, .epubIdentifier, .fileName])
+        #expect(candidates.map(\.fileName) == ["renamed.epub", "Other.epub", "Other.epub", "Book.epub"])
         #expect(candidates[1].progress?.updatedAt == progress("epub-new", 3).updatedAt)
         try await sync.register([.init(key: key("empty"), nextcloudFileID: "", epubIdentifier: "", fileName: "")])
         try await sync.save(progress("empty", 200))
@@ -137,8 +138,41 @@ import Testing
         try await sync.relink(key("new"), continuing: key("old"))
         #expect(try await sync.progress(for: key("new")) == progress("new", 2))
         let book = try #require(SampleBooks.downloaded.first)
-        let candidates = try await MockProgressSyncService.relinkPreview().relinkCandidates(for: book.identity)
+        let preview = MockProgressSyncService.relinkPreview()
+        let candidates = try await preview.relinkCandidates(for: book.identity)
         #expect(candidates.map(\.match) == [.epubIdentifier, .fileName])
+        #expect(candidates.map(\.fileName) == ["Earlier edition.epub", book.fileName])
+        #expect(try await !preview.hasSyncedData(for: #require(book.key)))
+    }
+
+    @Test func hasSyncedDataDetectsEveryKindAndExcludesIdentityOnly() async throws {
+        let sync: any ProgressSyncService = MockProgressSyncService(
+            localProgress: [key("local"): progress("local", 1)],
+            remoteProgress: [key("remote"): progress("remote", 2)]
+        )
+        #expect(try await !sync.hasSyncedData(for: key("empty")))
+        try await sync.register([.init(key: key("identity-only"), fileName: "Book.epub")])
+        #expect(try await !sync.hasSyncedData(for: key("identity-only")))
+        try await sync.save(StopMarker(bookKey: key("marker"), locator: .init(totalProgression: 0.4), createdAt: .now))
+        try await sync.removeMarker(for: key("removal"))
+        #expect(try await sync.marker(for: key("removal")) == nil)
+        try await sync.save(MetadataOverride(bookKey: key("metadata"), title: "Title", updatedAt: .now))
+        try await sync.append(ReadingSession(bookKey: key("sessions"), deviceID: "phone", startedAt: .now,
+                                            activeDuration: 60, pagesRead: 2,
+                                            startLocator: .init(totalProgression: 0.1), endLocator: .init(totalProgression: 0.2)))
+        for value in ["local", "remote", "marker", "removal", "metadata", "sessions"] {
+            #expect(try await sync.hasSyncedData(for: key(value)))
+        }
+    }
+
+    @Test func ambiguousRelinkPreviewOffersTwoEPUBMatchesWithFileNames() async throws {
+        let book = try #require(SampleBooks.downloaded.first)
+        let preview = MockProgressSyncService.ambiguousRelinkPreview()
+        let candidates = try await preview.relinkCandidates(for: book.identity)
+        #expect(candidates.map(\.match) == [.epubIdentifier, .epubIdentifier])
+        #expect(candidates.map(\.fileName) == ["Earlier edition.epub", book.fileName])
+        #expect(candidates.map { $0.progress?.percent } == [0.42, 0.2])
+        #expect(try await !preview.hasSyncedData(for: #require(book.key)))
     }
 
     private func key(_ value: String) -> BookKey { BookKey(rawValue: value) }
