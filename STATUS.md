@@ -83,6 +83,13 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Folder checks are cached per CloudClient session. A missing file keeps the cache. A failed folder check for a missing or encrypted folder, or a write into a missing folder, clears it.
 - Cross-device setup and device verification are pending.
 
+### SyncEngine
+- PR #31 review: local progress/import saves stay durable with newer remote schemas; uploads remain guarded and retry when supported. Offline pulls preserve cached positions. Flush task cleanup runs before completion; README documents background initialization. MobileBuildMCP simulator tests pass.
+- PR A: local-first progress actor, atomic per-book cache and durable pending pushes; offline retry, two-second flush coalescing, read-before-write last write wins, resume prompts, and confirmed imports.
+- Launch lists progress once and reads only changed files, with persisted etag/modified-date fingerprints. Newer-schema per-book envelopes are readable and protected against writes; dates use UTC ISO 8601 with milliseconds.
+- Re-link identity is reserved as null: Core must later supply BookIdentity. Shared state protocol methods explicitly throw until PR B (library, settings, collections, markers, metadata, stats); App integration should wait for B.
+- MobileBuildMCP simulator build and conflict/restore/offline/queue/schema/concurrency tests are passing.
+
 ## Phase 3: Progress UX
 
 **Status:** Not started.
