@@ -34,7 +34,18 @@ for package in ${packages[@]+"${packages[@]}"}; do
   fi
 done
 
+# Runs a command and prints how long it took as a GitHub Actions notice, even if it fails.
+timed() {
+  local name=$1 start=$SECONDS status=0
+  shift
+  "$@" || status=$?
+  echo "::notice::$name took $((SECONDS - start))s"
+  return "$status"
+}
+
+start=$SECONDS
 sim="${SIMULATOR_ID:-$("$root/scripts/simulator-id.sh")}"
+echo "::notice::Simulator pick took $((SECONDS - start))s"
 derived_data="${DERIVED_DATA:-$root/.build/DerivedData}"
 echo "Using simulator $sim"
 echo "Using DerivedData $derived_data"
@@ -50,7 +61,7 @@ common=(
 )
 
 echo "::group::Build app and tests"
-xcodebuild build-for-testing "${common[@]}" \
+timed "Build" xcodebuild build-for-testing "${common[@]}" \
   CODE_SIGNING_ALLOWED=NO \
   COMPILER_INDEX_STORE_ENABLE=NO
 echo "::endgroup::"
@@ -65,6 +76,12 @@ for package in "${packages[@]}"; do
   only+=("-only-testing:${package}Tests")
 done
 
+# Boot the simulator, or wait for a boot already in progress, so the boot isn't counted as test
+# time.
+echo "::group::Boot simulator"
+timed "Simulator boot wait" xcrun simctl bootstatus "$sim" -b
+echo "::endgroup::"
+
 echo "::group::Test ${packages[*]}"
-xcodebuild test-without-building "${common[@]}" "${only[@]}"
+timed "Test" xcodebuild test-without-building "${common[@]}" "${only[@]}"
 echo "::endgroup::"

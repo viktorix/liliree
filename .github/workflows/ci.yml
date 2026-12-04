@@ -78,10 +78,12 @@ jobs:
 
       - name: Pick simulator
         run: |
+          start=$SECONDS
           SIMULATOR_ID=$(scripts/simulator-id.sh)
+          echo "::notice::Simulator pick took $((SECONDS - start))s"
           echo "SIMULATOR_ID=$SIMULATOR_ID" >> "$GITHUB_ENV"
-          # Boot now so it's ready by the time the build finishes. Don't wait for it.
-          nohup sh -c "xcrun simctl boot '$SIMULATOR_ID' || true" >/dev/null 2>&1 &
+          # Not booted here: a background boot competes with the build for CPU.
+          # scripts/test-packages.sh boots it after the build.
 
       # Builds the app and every package's tests once, then tests the changed packages.
       # An empty PACKAGES list only builds.
