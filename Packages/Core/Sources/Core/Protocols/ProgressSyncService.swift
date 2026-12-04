@@ -6,6 +6,24 @@ import Foundation
 /// Reads return `nil` when nothing is stored. Saves are last-write-wins per book, by
 /// timestamp; implementations may debounce pushes.
 public protocol ProgressSyncService: Sendable {
+    /// Registers identity for sync envelopes; call on library load or when a key is computed.
+    /// Idempotent. Identities without a computed key are ignored.
+    func register(_ identities: [BookIdentity]) async throws
+
+    /// Keys with synced data matching this identity, excluding its own key. Match by nonempty
+    /// Nextcloud file ID, then EPUB identifier, then file name; sort best match first, then
+    /// newest progress (missing progress last). Ties may use key order for determinism.
+    /// The App automatically relinks file ID/EPUB matches and asks for file-name-only matches,
+    /// because different books can share a name. Multiple matches remain candidates for the App.
+    func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate]
+
+    /// Copies previousKey's synced data forward without changing or deleting its files.
+    /// New-key progress, markers (including removals), and metadata use last write wins;
+    /// equal timestamps keep the new key's value. Sessions include the previous key's history
+    /// without duplicates. Returned values belong to newKey. Idempotent, durable across restarts,
+    /// and synced to other devices; implementations choose how to persist the relationship.
+    func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws
+
     /// This device's cached resume position, including an initial restore or an accepted remote position.
     func progress(for bookKey: BookKey) async throws -> ReadingProgress?
     /// Saves locally and queues a push. An accepted remote position can be re-saved here with a fresh timestamp.
@@ -53,4 +71,25 @@ public protocol ProgressSyncService: Sendable {
 
     func collections() async throws -> [BookCollection]
     func save(_ collections: [BookCollection]) async throws
+}
+
+/// A previous book key with matching identity and its latest known reading position.
+public struct RelinkCandidate: Hashable, Sendable {
+    /// Match strength; larger values are safer matches.
+    public enum Match: Int, Comparable, Sendable {
+        case fileName = 0, epubIdentifier = 1, nextcloudFileID = 2
+
+        public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
+    public var previousKey: BookKey
+    public var match: Match
+    /// The previous key's latest position, for a "Continue from 42%?" prompt.
+    public var progress: ReadingProgress?
+
+    public init(previousKey: BookKey, match: Match, progress: ReadingProgress? = nil) {
+        self.previousKey = previousKey
+        self.match = match
+        self.progress = progress
+    }
 }

@@ -72,7 +72,10 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 
 ### Core
 - Device identity and backward-compatible progress attribution. Shared `SyncedLibrary` and `SyncedReaderSettings` JSON models, with guards against replacing newer schemas.
-- New persisted fields or enum values require a schema version bump. Older app versions refuse to write the newer file until updated.
+- New persisted fields or enum values require a schema version bump from the first TestFlight build onward. Before that first build, additive fields retain schema 1 because no app has shipped.
+- Sync safety contracts: versioned reads and conditional writes fail closed on unsupported providers; mock etags enforce conditions and support a racing-writer hook. Library/settings have optional save timestamps and nil-oldest comparisons.
+- Validation: MobileBuildMCP app simulator build and all 177 package tests pass, including six new Core sync safety tests.
+- Book identity registration, ranked re-link candidates and copy-forward re-link contracts cover progress, marker removals, metadata and additive sessions. CoreMocks supplies both automatic EPUB and file-name confirmation preview flows. Production storage protection and durable re-linking remain follow-up work after this Core PR merges.
 - Local sync folder and typography configuration, including E2EE validation, and a credential-free QR setup payload.
 - Sync lifecycle, cross-device resume prompts, and confirmed import apply contracts. Mocks cover the Settings screens and a sample EPUB with newer local import progress and an iPad further ahead.
 - SyncEngine and MoonImport implementation start after the Core PR merges. Moon+ samples are available to the owner outside the repo.
@@ -88,7 +91,8 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - PR B: per-device launch heartbeats, explicit settings saves, whole-list collections, marker tombstones, metadata last write wins and additive per-device stats.
 - All shared saves persist and queue despite newer remote schemas; upload guards retain pending work. Collections advance the list save timestamp by at least one millisecond so deletions sync.
 - Local marker, metadata and stats caches use atomic per-book files, eagerly loaded at init. shared.json holds only library, settings, collections, cached/legacy devices, lastSeen and fingerprints. App should initialize off the main thread.
-- Re-link identity remains null pending a Core contract. Settings use last-flush-wins without a timestamp; heartbeats write only this device file, after 24 hours or a name change. CloudFileService has no conditional writes, so concurrent remote writes can race.
+- Core now exposes identity registration, candidates and re-linking; SyncEngine temporarily throws `SyncEngineError.relinkNotImplemented` for all three until its follow-up PR. Persisting identities, discovering candidates and durable copy-forward re-linking remain to implement.
+- Settings/library still use last-flush-wins in the engine; follow-up must stamp and compare Core's optional `updatedAt` (nil oldest), use versioned reads/conditional writes with conflict retries and preserve schema guards. Heartbeats still write only this device file after 24 hours or a name change. CloudClient must supply atomic etags/conditional WebDAV operations first; existing engine writes can still race.
 - MobileBuildMCP simulator build and all 55 tests pass, including schema recovery, per-book file isolation, launch caching, concurrent device heartbeats, 24-hour/name throttling, legacy devices and pending-save safety.
 - Library restores are persisted as restore-only: flush adopts an existing server library without writing; explicit saves clear the flag and retain last-flush-wins. Collection restores already compare their unchanged timestamps against the latest remote list.
 - Missing root files preserve local values: library/collections queue restoration with unchanged list timestamps; settings upload only on explicit saves. Missing marker, tombstone, metadata, progress and stats files retain local data; own missing device entries recover on the next launch.

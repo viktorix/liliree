@@ -236,6 +236,19 @@ public actor SyncEngine: ProgressSyncService {
         return position
     }
 
+    // Temporary until the identity/relink implementation lands after the Core contract.
+    public func register(_ identities: [BookIdentity]) async throws {
+        throw SyncEngineError.relinkNotImplemented
+    }
+
+    public func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate] {
+        throw SyncEngineError.relinkNotImplemented
+    }
+
+    public func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {
+        throw SyncEngineError.relinkNotImplemented
+    }
+
     func remotePath(_ suffix: String) -> String { configuration.folderPath + "/" + suffix }
 
     func readIfPresent(_ path: String) async throws -> Data? {
@@ -261,6 +274,7 @@ public actor SyncEngine: ProgressSyncService {
 }
 
 public enum SyncEngineError: Error, Equatable, Sendable {
+    case relinkNotImplemented
     case localDirectoryScopeMismatch
     case invalidFileComponent(String)
     case mismatchedBookKey
