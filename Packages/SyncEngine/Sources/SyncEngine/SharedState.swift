@@ -132,10 +132,8 @@ extension SyncEngine {
             let files: [CloudItem]
             do { files = try await storage.listFolder(at: remotePath("stats/\(book)")) }
             catch CloudError.notFound {
-                try pruneSessions(book, keeping: [])
                 return cachedSessions(book)
             }
-            try pruneSessions(book, keeping: Set(files.map(\.path)))
             for file in files where !file.isFolder && file.name.hasSuffix(".json") {
                 let deviceID = String(file.name.dropLast(5))
                 try validateComponent(deviceID)
@@ -166,15 +164,6 @@ extension SyncEngine {
             .sorted { $0.startedAt < $1.startedAt }
     }
 
-    private func pruneSessions(_ book: String, keeping paths: Set<String>) throws {
-        var next = shared
-        for (key, record) in next.stats where key.hasPrefix(book + "/")
-            && record.pending == nil && !paths.contains(remotePath("stats/\(key).json")) {
-            next.stats[key] = nil
-        }
-        try persistShared(next, bookFile: "stats/" + book)
-    }
-
     func persistShared(_ next: SharedState, bookFile: String? = nil) throws {
         if let bookFile {
             let parts = bookFile.split(separator: "/")
@@ -199,7 +188,7 @@ extension SyncEngine {
     // Time is injectable internally for deterministic throttle tests.
     func heartbeat(at now: Date = .now) async throws {
         try validateComponent(device.id)
-        let previous = assembledDevices().first { $0.id == device.id }
+        let previous = shared.deviceFiles?[device.id]
         guard previous == nil || previous!.name != device.name
                 || now.timeIntervalSince(previous!.lastSeen) > 24 * 60 * 60 else { return }
         let value = SyncedDevice(identity: device, lastSeen: now)
@@ -235,35 +224,48 @@ extension SyncEngine {
         let matches = listing.filter { !$0.isFolder && $0.path == path }
         let fingerprint = matches.count == 1 ? matches.first.map(FileFingerprint.init) : nil
         if let fingerprint, fingerprint.isUsable, shared.fingerprints[path] == fingerprint { return }
-        // Absence in a successful listing means no remote value. Duplicate/invalid
-        // validators are never grounds for skipping an existing file.
+        // Missing remote files are not deletion requests. Keep local data and
+        // restore library/collections on flush without changing their timestamps.
         let generation = rootGenerations[name]
         let bytes = matches.isEmpty ? nil : try await readIfPresent(path)
         // A local save/upload during the read invalidates this result, including
         // a save that has already flushed by the time the read resumes.
         guard generation == rootGenerations[name] else { return }
         var next = shared
+        guard let bytes else {
+            if name == "library.json", next.library.value != nil {
+                next.library.pending = next.library.pending ?? UUID()
+                next.libraryFoldersPending = true
+            } else if name == "collections.json", next.collections.value != nil {
+                next.collections.pending = next.collections.pending ?? UUID()
+            }
+            // Settings stay local, with no new pending upload: only an App save
+            // may opt them in. Preserve any upload already explicitly queued.
+            next.fingerprints[path] = nil
+            try persistShared(next)
+            return
+        }
         switch name {
         case "library.json":
-            let value = try bytes.map { try SyncJSON.decode(SyncedLibrary.self, from: $0) }
-            for entry in value?.devices ?? [] {
+            let value = try SyncJSON.decode(SyncedLibrary.self, from: bytes)
+            for entry in value.devices {
                 if next.legacyDevices == nil { next.legacyDevices = [:] }
                 if next.legacyDevices?[entry.id] == nil || entry.lastSeen > next.legacyDevices![entry.id]!.lastSeen {
                     next.legacyDevices?[entry.id] = entry
                 }
             }
-            next.library.remoteSchemaVersion = value?.schemaVersion
+            next.library.remoteSchemaVersion = value.schemaVersion
             if next.library.pending == nil { next.library.value = value }
         case "settings.json":
-            let value = try bytes.map { try SyncJSON.decode(SyncedReaderSettings.self, from: $0) }
-            next.settings.remoteSchemaVersion = value?.schemaVersion
+            let value = try SyncJSON.decode(SyncedReaderSettings.self, from: bytes)
+            next.settings.remoteSchemaVersion = value.schemaVersion
             if next.settings.pending == nil { next.settings.value = value }
         default:
-            let value = try bytes.map { try SyncJSON.decode(SyncEnvelope<CollectionList>.self, from: $0) }
-            next.collections.remoteSchemaVersion = value?.schemaVersion
+            let value = try SyncJSON.decode(SyncEnvelope<CollectionList>.self, from: bytes)
+            next.collections.remoteSchemaVersion = value.schemaVersion
             if next.collections.pending == nil { next.collections.value = value }
         }
-        next.fingerprints[path] = bytes == nil ? nil : fingerprint
+        next.fingerprints[path] = fingerprint
         try persistShared(next)
     }
 

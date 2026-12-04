@@ -58,7 +58,9 @@ The complete launch lists the sync root, `progress/`, `devices/`, `markers/` and
 `metadata/` once each. Root library/settings/collections and all listed device,
 marker and metadata files are read only when their fingerprints change or are
 missing/unusable. Etags take priority over full-precision modified dates; empty
-etags are unusable. Missing files/folders mean no remote value. Failed listings or
+etags are unusable. Missing files/folders never erase local values. Library folders and collections
+are queued for restoration without changing the collection timestamp; settings
+remain local and are uploaded only on an explicit App save. Failed listings or
 reads are errors (offline returns normally), never evidence that a file is absent.
 Pending local library, settings and collections saves are preserved during pulls.
 A save or upload during a root read invalidates its result. Uploads clear root
@@ -130,7 +132,8 @@ existing remote sessions, deduplicating exact values at the persisted millisecon
 date precision so retries do not double-count. `sessions(for:)` lists the book's
 stats directory and reads every device file, returning their sessions plus local
 pending sessions. Missing folders mean no remote sessions; offline returns the
-local cache. No operation writes another device's file. Every per-book file,
+local cache. Missing remote session files never prune cached reading history.
+Unreadable files throw and preserve the cached sessions. No operation writes another device's file. Every per-book file,
 including stats, reserves `identity` and guards newer schemas.
 
 
@@ -183,3 +186,18 @@ If tombstones were deleted after a while, a device that came back online later
 could push its old marker again, and a marker you removed would reappear. Data
 safety comes first in Liliree's sync, so tombstones are kept. The cost is at most
 one small file per book.
+
+
+**What happens if a sync file disappears from the server?**
+
+Liliree never erases data on your device because a file is missing from the sync
+folder. It keeps the local copy and, for the library folder list and collections,
+writes the file back on the next sync. Settings come back the next time you change
+them on a device with typography sync on.
+
+Collection restoration keeps its original timestamp so a newer list from another
+device still wins. Local markers, permanent tombstones, metadata, progress and
+cached reading sessions are also retained when their files disappear. Unreadable
+files preserve local data and surface an error rather than acting as deletions.
+Device entries are display data: missing entries can leave the cache; this device
+publishes its own missing entry through the heartbeat on the following launch.

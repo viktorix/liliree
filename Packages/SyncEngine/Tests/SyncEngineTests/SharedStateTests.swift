@@ -135,7 +135,7 @@ struct SharedStateTests {
         #expect(try await a.sessions(for: key).count == 1)
         await fixture.mock.setFailure(nil)
         try await fixture.mock.deleteItem(at: "/.liliree/stats")
-        #expect(try await a.sessions(for: key).isEmpty)
+        #expect(try await a.sessions(for: key).count == 1) // Missing remote data is not a deletion.
     }
 
     @Test func fractionalSessionDatesRemainIdempotent() async throws {
