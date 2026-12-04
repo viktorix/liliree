@@ -159,18 +159,26 @@ struct EngineTests {
         #expect(await fixture.storage.writes.isEmpty)
     }
 
-    @Test func approvedImportUsesCachedRemoteTimestampAndWins() async throws {
+    @Test(arguments: [1, 2]) func approvedImportUsesCachedRemoteTimestampAndWins(schema: Int) async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
         let a = try fixture.engine("a")
         let b = try fixture.engine("b")
         let future = position(percent: 0.9, time: 9_000_000_000, device: "b")
-        try await fixture.put(future)
+        var envelope = SyncEnvelope(value: future)
+        envelope.schemaVersion = schema
+        await fixture.mock.addFile(path("book"), data: try SyncJSON.encode(envelope))
         try await a.pullOnLaunch()
         let book = Book(key: future.bookKey, source: .init(provider: .local, path: "book.epub"), format: .epub, title: "Book")
         let match = ImportPreview.Match(book: book, imported: .init(fileName: "book.epub", percent: 0.2, updatedAt: Date(timeIntervalSince1970: 1)), localIsNewer: false)
         #expect(try await !a.applyImport(.init(match: match, sourceName: "Moon+")))
         #expect(try await a.applyImport(.init(match: match, sourceName: "Moon+", overwriteNewerLocal: true)))
+        #expect(try await a.progress(for: future.bookKey)?.percent == 0.2)
+        if schema == 2 {
+            await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.flush() }
+            #expect(await a.records["book"]?.pending != nil)
+            try await fixture.put(future)
+        }
         try await a.flush()
         try await b.pullOnLaunch()
         let result = try #require(await b.progress(for: future.bookKey))
@@ -180,7 +188,7 @@ struct EngineTests {
         #expect(result.deviceName == "Moon+")
     }
 
-    @Test func futureSchemaReadsButRefusesLocalAndQueuedWrites() async throws {
+    @Test func futureSchemaReadsAllowsLocalAndRefusesQueuedWrites() async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
         let a = try fixture.engine("a")
@@ -192,11 +200,48 @@ struct EngineTests {
         await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.flush() }
         #expect(await fixture.storage.writes.isEmpty)
         try await a.pullOnLaunch()
-        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.save(position(time: 50)) }
+        try await a.save(position(percent: 0.8, time: 50))
+        #expect(try await a.progress(for: BookKey(rawValue: "book"))?.percent == 0.8)
+        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.flush() }
+        #expect(await a.records["book"]?.pending != nil)
         let b = try fixture.engine("b")
         try await b.pullOnLaunch()
         #expect(try await b.progress(for: BookKey(rawValue: "book"))?.percent == 0.5)
         #expect(try await fixture.mock.readFile(at: path("book")) == bytes)
+    }
+
+    @Test func queuedProgressUploadsAfterRemoteSchemaBecomesSupported() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let a = try fixture.engine("a")
+        var envelope = SyncEnvelope(value: position(time: 30))
+        envelope.schemaVersion = 2
+        await fixture.mock.addFile(path("book"), data: try SyncJSON.encode(envelope))
+        try await a.pullOnLaunch()
+        try await a.save(position(percent: 0.8, time: 50))
+        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.flush() }
+        #expect(await a.records["book"]?.pending != nil)
+        try await fixture.put(position(time: 30))
+        let restarted = try fixture.engine("a")
+        try await restarted.flush()
+        #expect(try await remote(fixture).percent == 0.8)
+        #expect(await restarted.records["book"]?.pending == nil)
+    }
+
+    @Test func offlinePullsPreserveLocalAndCachedRemote() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let a = try fixture.engine("a")
+        try await fixture.put(position(time: 30, device: "b"))
+        try await a.pullOnLaunch()
+        try await a.save(position(percent: 0.2, time: 20))
+        let before = try SyncJSON.encode(await a.records["book"])
+        await fixture.mock.setFailure(.offline)
+        #expect(try await a.pullOnOpen(for: BookKey(rawValue: "book")) == nil)
+        #expect(try await a.progress(for: BookKey(rawValue: "book"))?.percent == 0.2)
+        #expect(try SyncJSON.encode(await a.records["book"]) == before)
+        try await a.pullOnLaunch()
+        #expect(try SyncJSON.encode(await a.records["book"]) == before)
     }
 
     @Test func serverFailureRetainsQueueAndConcurrentFlushesCoalesce() async throws {

@@ -15,6 +15,9 @@ folder changes. Do not run two engines against the same local directory. The loc
 scope check detects changed folder/device IDs; account isolation belongs to the App
 because `CloudFileService` does not expose an account identifier.
 
+Create the engine off the main thread: initialization synchronously reads every
+per-book record from disk (1,000+ files in a large library).
+
 Call `pullOnLaunch()` at launch, `pullOnOpen(for:)` before opening a book, and
 `save(_ progress:)` on every page turn. Launch only seeds missing local positions;
 existing positions stay in place for the resume prompt on open. Accepting a prompt
@@ -23,8 +26,8 @@ not persist a dismissal. Same-device positions do not prompt.
 
 Await `flush()` on pause, background, and close (with the App's background execution
 time if needed). Calls share a **two-second bounded coalescing window**, including
-its awaited upload; repeated calls do not reset the deadline. Offline flushes return
-normally and keep pending work on disk. Retry by calling `flush` again after
+its awaited upload; repeated calls do not reset the deadline. `flush`, `pullOnLaunch`, and `pullOnOpen` treat offline as normal: pulls
+leave cached state untouched and open returns nil; flush keeps pending work on disk. Retry by calling `flush` again after
 connectivity returns. Other errors throw and keep failed entries queued, while
 independent books can still upload. A process killed before flushing loses no saved
 position or pending flag. Each book's local position, remote cache, listing
@@ -39,8 +42,8 @@ Remote progress is `<syncFolder>/progress/<bookKey>.json`:
 All dates use UTC ISO 8601 with milliseconds. Reads also accept whole-second ISO
 8601. The reserved `identity` field needs a later small Core PR supplying
 `BookIdentity` to the engine; today's protocol supplies only `BookKey`. Compatible
-fields from newer-schema envelopes can be read, but local saves and uploads refuse
-to replace them with `SyncSchemaError`. Uploads guard the latest remote header even
+fields from newer-schema envelopes can be read, while local saves and imports always persist and queue progress. Uploads refuse
+to replace newer schemas with `SyncSchemaError`, leaving the entry queued. Uploads guard the latest remote header even
 when a future payload cannot decode.
 
 Launch lists `progress/` once and reads only new/changed files, using etag first,
