@@ -10,6 +10,7 @@ struct SharedStateTests {
         defer { fixture.clean() }
         let a = try fixture.engine("a")
         let b = try fixture.engine("b")
+        try await a.pullOnLaunch()
         try await a.save(SyncedLibrary(folders: ["/Books"]))
         try await a.flush()
         try await b.pullOnLaunch()
@@ -175,14 +176,14 @@ struct SharedStateTests {
         let a = try fixture.engine("a")
         await fixture.mock.addFile("/.liliree/library.json", data: Data(#"{"schemaVersion":2,"folders":["/Future"],"devices":[],"newField":true}"#.utf8))
         await fixture.mock.addFile("/.liliree/settings.json", data: Data(#"{"schemaVersion":2,"font":"future-font","theme":"dark"}"#.utf8))
-        await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.pullOnLaunch() }
+        try await a.pullOnLaunch()
         #expect(await a.library()?.folders == ["/Future"])
         #expect(await a.settings()?.theme == .dark)
         #expect(await a.settings()?.font == .system)
         try await a.save(SyncedLibrary())
         try await a.save(SyncedReaderSettings())
         await #expect(throws: SyncSchemaError.newerSchema(found: 2, supported: 1)) { try await a.flush() }
-        #expect(await fixture.storage.writes.isEmpty)
+        #expect(await fixture.storage.writes == ["/.liliree/devices/a.json"])
     }
 
     @Test func settingsWriteOnlyOnSaveRegardlessOfTypographyToggle() async throws {
@@ -190,7 +191,7 @@ struct SharedStateTests {
         defer { fixture.clean() }
         let a = try fixture.engine("a") // syncTypography defaults false.
         try await a.pullOnLaunch()
-        #expect(await fixture.storage.writes.allSatisfy { $0.hasSuffix("library.json") })
+        #expect(await fixture.storage.writes.allSatisfy { $0.hasSuffix("devices/a.json") })
         let settings = SyncedReaderSettings(font: .georgia, fontSize: 1.2, theme: .dark)
         try await a.save(settings)
         try await a.flush()
@@ -200,7 +201,7 @@ struct SharedStateTests {
         let b = try fixture.engine("b")
         try await b.pullOnLaunch()
         #expect(await b.settings() == settings)
-        #expect(await fixture.storage.writes == ["/.liliree/library.json"])
+        #expect(await fixture.storage.writes == ["/.liliree/devices/b.json"])
     }
 
     @Test func metadataLastWriteWinsAndSharedQueueSurvivesOfflineRestart() async throws {
@@ -371,18 +372,21 @@ struct SharedStateTests {
     @Test func launchCountsIncludeHeartbeatAndSharedFiles() async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
+        await fixture.mock.addFile("/.liliree/library.json", data: try SyncJSON.encode(SyncedLibrary(folders: ["/Books"])))
+        await fixture.mock.addFile("/.liliree/settings.json", data: try SyncJSON.encode(SyncedReaderSettings()))
+        await fixture.mock.addFile("/.liliree/collections.json", data: try SyncJSON.encode(SyncEnvelope(value: CollectionList(collections: [], updatedAt: .distantPast))))
         for key in ["one", "two", "three"] { try await fixture.put(position(key: key)) }
         await fixture.mock.addFile("/.liliree/markers/one.json", data: try SyncJSON.encode(SyncEnvelope(value: MarkerState(marker: StopMarker(bookKey: .init(rawValue: "one"), locator: .init(totalProgression: 0), createdAt: .now)))))
         await fixture.mock.addFile("/.liliree/metadata/two.json", data: try SyncJSON.encode(SyncEnvelope(value: MetadataOverride(bookKey: .init(rawValue: "two"), title: "Title", updatedAt: .now))))
         do { try await fixture.engine("a").pullOnLaunch() }
-        #expect(await fixture.storage.lists.count == 3) // progress, markers, metadata
-        #expect(await fixture.storage.reads.count == 8) // progress x3, library, settings, collections
-        #expect(await fixture.storage.writes.count == 1) // library heartbeat
+        #expect(await fixture.storage.lists.count == 5) // progress, root, devices, markers, metadata
+        #expect(await fixture.storage.reads.count == 9) // progress x3, shared x3, marker, metadata, own device
+        #expect(await fixture.storage.writes.count == 1) // own device heartbeat
         await fixture.storage.resetCounts()
         try await fixture.engine("a").pullOnLaunch()
-        #expect(await fixture.storage.lists.count == 3)
-        #expect(await fixture.storage.reads.count == 3)
-        #expect(await fixture.storage.writes.count == 1)
+        #expect(await fixture.storage.lists.count == 5)
+        #expect(await fixture.storage.reads.isEmpty)
+        #expect(await fixture.storage.writes.isEmpty)
     }
 }
 

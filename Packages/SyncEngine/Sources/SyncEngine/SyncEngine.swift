@@ -15,6 +15,7 @@ public actor SyncEngine: ProgressSyncService {
     let device: DeviceIdentity
     let localDirectory: URL
     var records: [String: ProgressRecord]
+    var rootGenerations: [String: UUID] = [:]
     var shared: SharedState
     private var flushTask: Task<Void, any Error>?
 
@@ -263,5 +264,6 @@ public enum SyncEngineError: Error, Equatable, Sendable {
     case localDirectoryScopeMismatch
     case invalidFileComponent(String)
     case mismatchedBookKey
+    case mismatchedDeviceID
     case foreignDeviceSession
 }

@@ -21,8 +21,11 @@ struct CollectionList: Codable, Sendable {
 
 struct SharedState: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
-        case library, libraryFoldersPending, lastSeen, settings, collections, fingerprints
+        case library, libraryFoldersPending, lastSeen, settings, collections, fingerprints, deviceFiles, legacyDevices
     }
+
+    var legacyDevices: [String: SyncedDevice]?
+    var deviceFiles: [String: SyncedDevice]?
 
     var library = QueuedValue<SyncedLibrary>()
     var libraryFoldersPending = false

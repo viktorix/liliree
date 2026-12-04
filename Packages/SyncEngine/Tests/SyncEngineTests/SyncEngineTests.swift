@@ -333,7 +333,7 @@ struct Fixture: Sendable {
 
 /// Instrument Core's real mock without changing Core or reimplementing its storage.
 actor RecordingStorage: CloudFileService {
-    enum ListingMode { case normal, modifiedDateOnly, noValidators }
+    enum ListingMode { case normal, modifiedDateOnly, noValidators, emptyETag }
     let mock: MockCloudFileService
     var reads: [String] = []
     var lists: [String] = []
@@ -343,6 +343,15 @@ actor RecordingStorage: CloudFileService {
     private var shouldPause = false
     private var paused: CheckedContinuation<Void, Never>?
     private var observer: CheckedContinuation<Void, Never>?
+    private var pauseReadPath: String?
+    private var pausedRead: CheckedContinuation<Void, Never>?
+    private var readObserver: CheckedContinuation<Void, Never>?
+    func pauseNextRead(at path: String) { pauseReadPath = path }
+    func waitForPausedRead() async {
+        if pausedRead != nil { return }
+        await withCheckedContinuation { readObserver = $0 }
+    }
+    func resumeRead() { pausedRead?.resume(); pausedRead = nil }
     private var listingMode = ListingMode.normal
     init(_ mock: MockCloudFileService) { self.mock = mock }
     func resetCounts() { reads = []; lists = []; writes = [] }
@@ -358,13 +367,23 @@ actor RecordingStorage: CloudFileService {
         return try await mock.listFolder(at: path).map { item in
             var item = item
             if listingMode != .normal { item.etag = nil }
-            if listingMode == .noValidators { item.modifiedAt = nil }
+            if listingMode == .noValidators || listingMode == .emptyETag { item.modifiedAt = nil }
+            if listingMode == .emptyETag { item.etag = "" }
             return item
         }
     }
     func readFile(at path: String) async throws -> Data {
         reads.append(path)
-        return try await mock.readFile(at: path)
+        let bytes = try await mock.readFile(at: path)
+        if pauseReadPath == path {
+            pauseReadPath = nil
+            await withCheckedContinuation { continuation in
+                pausedRead = continuation
+                readObserver?.resume()
+                readObserver = nil
+            }
+        }
+        return bytes
     }
     func writeFile(_ data: Data, to path: String) async throws {
         writes.append(path)

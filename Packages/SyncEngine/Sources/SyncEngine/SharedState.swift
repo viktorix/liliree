@@ -2,18 +2,36 @@ import Core
 import Foundation
 
 extension SyncEngine {
-    public func library() -> SyncedLibrary? { shared.library.value }
+    public func library() -> SyncedLibrary? {
+        guard var value = shared.library.value else {
+            guard !(shared.deviceFiles ?? [:]).isEmpty else { return nil }
+            return SyncedLibrary(devices: assembledDevices())
+        }
+        value.devices = assembledDevices()
+        return value
+    }
+
+    private func assembledDevices() -> [SyncedDevice] {
+        var devices = shared.legacyDevices ?? [:]
+        for entry in shared.library.value?.devices ?? [] { devices[entry.id] = entry }
+        for entry in (shared.deviceFiles ?? [:]).values {
+            if devices[entry.id] == nil || entry.lastSeen >= devices[entry.id]!.lastSeen {
+                devices[entry.id] = entry
+            }
+        }
+        return devices.values.sorted { $0.id < $1.id }
+    }
 
     public func save(_ library: SyncedLibrary) throws {
         var next = shared
         // The device list supplied by the caller is never authoritative for other devices.
         var value = library
         value.devices = shared.library.value?.devices ?? []
-        upsertDevice(in: &value, at: shared.lastSeen ?? .now)
         next.library.value = value
         next.library.pending = UUID()
         next.libraryFoldersPending = true
         try persistShared(next)
+        rootGenerations["library.json"] = UUID()
     }
 
     public func settings() -> SyncedReaderSettings? { shared.settings.value }
@@ -23,6 +41,7 @@ extension SyncEngine {
         next.settings.value = settings
         next.settings.pending = UUID()
         try persistShared(next)
+        rootGenerations["settings.json"] = UUID()
     }
 
     public func collections() -> [BookCollection] { shared.collections.value?.value.collections ?? [] }
@@ -35,6 +54,7 @@ extension SyncEngine {
         next.collections.value = envelope
         next.collections.pending = UUID()
         try persistShared(next)
+        rootGenerations["collections.json"] = UUID()
     }
 
     public func marker(for bookKey: BookKey) throws -> StopMarker? {
@@ -172,44 +192,108 @@ extension SyncEngine {
         shared = next
     }
 
-    private func upsertDevice(in library: inout SyncedLibrary, at date: Date) {
-        library.devices.removeAll { $0.id == device.id }
-        library.devices.append(SyncedDevice(identity: device, lastSeen: date))
+    // Time is injectable internally for deterministic throttle tests.
+    func heartbeat(at now: Date = .now) async throws {
+        try validateComponent(device.id)
+        let previous = assembledDevices().first { $0.id == device.id }
+        guard previous == nil || previous!.name != device.name
+                || now.timeIntervalSince(previous!.lastSeen) > 24 * 60 * 60 else { return }
+        let value = SyncedDevice(identity: device, lastSeen: now)
+        try await storage.writeFile(SyncJSON.encode(value), to: remotePath("devices/\(device.id).json"))
+        var next = shared
+        if next.deviceFiles == nil { next.deviceFiles = [:] }
+        next.deviceFiles?[device.id] = value
+        next.lastSeen = now
+        next.fingerprints[remotePath("devices/\(device.id).json")] = nil
+        try persistShared(next)
     }
 
     func pullSharedOnLaunch() async throws {
-        var next = shared
-        next.lastSeen = .now
-        next.library.pending = UUID()
-        try persistShared(next)
+        let root: [CloudItem]
+        do { root = try await storage.listFolder(at: configuration.folderPath) }
+        catch CloudError.notFound { root = [] }
         var firstError: (any Error)?
-        do { try await pushLibrary() } catch { firstError = error }
-        do {
-            if let bytes = try await readIfPresent(remotePath("settings.json")) {
-                let settings = try SyncJSON.decode(SyncedReaderSettings.self, from: bytes)
-                var next = shared
-                next.settings.remoteSchemaVersion = settings.schemaVersion
-                if next.settings.pending == nil { next.settings.value = settings }
-                try persistShared(next)
-            }
-        } catch { if firstError == nil { firstError = error } }
-        do { try await refreshCollections() } catch { if firstError == nil { firstError = error } }
+        for name in ["library.json", "settings.json", "collections.json"] {
+            do { try await refreshRootFile(name, listing: root) }
+            catch { if firstError == nil { firstError = error } }
+        }
+        // Write before listing devices so this launch can cache the new fingerprint.
+        do { try await heartbeat() } catch { if firstError == nil { firstError = error } }
+        do { try await refreshDevices() } catch { if firstError == nil { firstError = error } }
         for kind in ["markers", "metadata"] {
             do { try await refreshPerBook(kind) } catch { if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
     }
 
-    private func refreshCollections() async throws {
-        guard let bytes = try await readIfPresent(remotePath("collections.json")) else { return }
-        let remote = try SyncJSON.decode(SyncEnvelope<CollectionList>.self, from: bytes)
+    private func refreshRootFile(_ name: String, listing: [CloudItem]) async throws {
+        let path = remotePath(name)
+        let matches = listing.filter { !$0.isFolder && $0.path == path }
+        let fingerprint = matches.count == 1 ? matches.first.map(FileFingerprint.init) : nil
+        if let fingerprint, fingerprint.isUsable, shared.fingerprints[path] == fingerprint { return }
+        // Absence in a successful listing means no remote value. Duplicate/invalid
+        // validators are never grounds for skipping an existing file.
+        let generation = rootGenerations[name]
+        let bytes = matches.isEmpty ? nil : try await readIfPresent(path)
+        // A local save/upload during the read invalidates this result, including
+        // a save that has already flushed by the time the read resumes.
+        guard generation == rootGenerations[name] else { return }
         var next = shared
-        next.collections.remoteSchemaVersion = remote.schemaVersion
-        if next.collections.value == nil || remote.value.updatedAt >= next.collections.value!.value.updatedAt {
-            next.collections.value = remote
-            next.collections.pending = nil
+        switch name {
+        case "library.json":
+            let value = try bytes.map { try SyncJSON.decode(SyncedLibrary.self, from: $0) }
+            for entry in value?.devices ?? [] {
+                if next.legacyDevices == nil { next.legacyDevices = [:] }
+                if next.legacyDevices?[entry.id] == nil || entry.lastSeen > next.legacyDevices![entry.id]!.lastSeen {
+                    next.legacyDevices?[entry.id] = entry
+                }
+            }
+            next.library.remoteSchemaVersion = value?.schemaVersion
+            if next.library.pending == nil { next.library.value = value }
+        case "settings.json":
+            let value = try bytes.map { try SyncJSON.decode(SyncedReaderSettings.self, from: $0) }
+            next.settings.remoteSchemaVersion = value?.schemaVersion
+            if next.settings.pending == nil { next.settings.value = value }
+        default:
+            let value = try bytes.map { try SyncJSON.decode(SyncEnvelope<CollectionList>.self, from: $0) }
+            next.collections.remoteSchemaVersion = value?.schemaVersion
+            if next.collections.pending == nil { next.collections.value = value }
+        }
+        next.fingerprints[path] = bytes == nil ? nil : fingerprint
+        try persistShared(next)
+    }
+
+    private func refreshDevices() async throws {
+        let files: [CloudItem]
+        do { files = try await storage.listFolder(at: remotePath("devices")) }
+        catch CloudError.notFound { files = [] }
+        let paths = Set(files.filter { !$0.isFolder }.map(\.path))
+        var next = shared
+        for id in (next.deviceFiles ?? [:]).keys where !paths.contains(remotePath("devices/\(id).json")) {
+            next.deviceFiles?[id] = nil
+            next.fingerprints[remotePath("devices/\(id).json")] = nil
         }
         try persistShared(next)
+        var firstError: (any Error)?
+        for file in files where !file.isFolder && file.name.hasSuffix(".json") {
+            do {
+                let id = String(file.name.dropLast(5))
+                try validateComponent(id)
+                guard file.path == remotePath("devices/\(id).json") else { continue }
+                let fingerprint = FileFingerprint(file)
+                if fingerprint.isUsable, shared.fingerprints[file.path] == fingerprint,
+                   shared.deviceFiles?[id] != nil { continue }
+                guard let bytes = try await readIfPresent(file.path) else { continue }
+                let value = try SyncJSON.decode(SyncedDevice.self, from: bytes)
+                guard value.id == id else { throw SyncEngineError.mismatchedDeviceID }
+                var next = shared
+                if next.deviceFiles == nil { next.deviceFiles = [:] }
+                next.deviceFiles?[id] = value
+                next.fingerprints[file.path] = fingerprint
+                try persistShared(next)
+            } catch { if firstError == nil { firstError = error } }
+        }
+        if let firstError { throw firstError }
     }
 
     private func refreshPerBook(_ kind: String) async throws {
@@ -291,29 +375,25 @@ extension SyncEngine {
         guard let revision = snapshot.library.pending else { return }
         let bytes = try await readIfPresent(remotePath("library.json"))
         let candidate = snapshot.library.value ?? SyncedLibrary()
-        do {
-            _ = try candidate.encodedForWrite(replacing: bytes, using: SyncJSON.encoder())
-        } catch let error as SyncSchemaError {
-            // A heartbeat must not stop a new device from reading compatible fields
-            // in a future library, even though the heartbeat itself cannot be written.
-            if let bytes, let remote = try? SyncJSON.decode(SyncedLibrary.self, from: bytes) {
-                var next = shared
-                next.library.remoteSchemaVersion = remote.schemaVersion
-                if !next.libraryFoldersPending { next.library.value = remote }
-                try persistShared(next)
-            }
-            throw error
-        }
-        let remote = try bytes.map { try SyncJSON.decode(SyncedLibrary.self, from: $0) }
-        var value = SyncedLibrary(folders: remote?.folders ?? [], devices: remote?.devices ?? [])
-        if snapshot.libraryFoldersPending { value.folders = candidate.folders }
-        upsertDevice(in: &value, at: snapshot.lastSeen ?? .now)
+        var value = candidate
+        value.devices = []
         let encoded = try value.encodedForWrite(replacing: bytes, using: SyncJSON.encoder())
+        let legacy = try bytes.map { try SyncJSON.decode(SyncedLibrary.self, from: $0).devices } ?? []
         try await storage.writeFile(encoded, to: remotePath("library.json"))
         var next = shared
+        for entry in legacy {
+            if next.legacyDevices == nil { next.legacyDevices = [:] }
+            if next.legacyDevices?[entry.id] == nil || entry.lastSeen > next.legacyDevices![entry.id]!.lastSeen {
+                next.legacyDevices?[entry.id] = entry
+            }
+        }
+        rootGenerations["library.json"] = UUID()
+        next.fingerprints[remotePath("library.json")] = nil
         next.library.remoteSchemaVersion = value.schemaVersion
         if next.library.pending == revision {
-            next.library.value = value
+            var cached = value
+            cached.devices = shared.library.value?.devices ?? []
+            next.library.value = cached
             next.library.pending = nil
             next.libraryFoldersPending = false
         }
@@ -328,6 +408,8 @@ extension SyncEngine {
         let encoded = try value.encodedForWrite(replacing: bytes, using: SyncJSON.encoder())
         try await storage.writeFile(encoded, to: path)
         var next = shared
+        rootGenerations["settings.json"] = UUID()
+        next.fingerprints[path] = nil
         next.settings.remoteSchemaVersion = value.schemaVersion
         if next.settings.pending == revision { next.settings.pending = nil }
         try persistShared(next)
@@ -346,6 +428,8 @@ extension SyncEngine {
             winner = value
         } else { winner = remote! }
         var next = shared
+        rootGenerations["collections.json"] = UUID()
+        next.fingerprints[path] = nil
         next.collections.remoteSchemaVersion = winner.schemaVersion
         if next.collections.pending == revision { next.collections.value = winner; next.collections.pending = nil }
         try persistShared(next)

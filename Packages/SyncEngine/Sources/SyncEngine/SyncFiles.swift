@@ -29,11 +29,11 @@ struct ProgressRecord: Codable, Sendable {
 
 struct FileFingerprint: Codable, Equatable, Sendable {
     var etag: String?
-    // Compare the same ISO 8601 precision before and after local persistence.
+    // Retain the full provider timestamp precision across local persistence.
     var modifiedAt: String?
     init(_ item: CloudItem) {
-        etag = item.etag
-        modifiedAt = item.etag == nil ? item.modifiedAt.map(SyncJSON.dateString) : nil
+        etag = item.etag.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        modifiedAt = etag == nil ? item.modifiedAt.map { String($0.timeIntervalSinceReferenceDate) } : nil
     }
     var isUsable: Bool { etag != nil || modifiedAt != nil }
 }
