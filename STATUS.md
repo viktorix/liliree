@@ -84,11 +84,16 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Cross-device setup and device verification are pending.
 
 ### SyncEngine
-- PR #31 review: local progress/import saves stay durable with newer remote schemas; uploads remain guarded and retry when supported. Offline pulls preserve cached positions. Flush task cleanup runs before completion; README documents background initialization. MobileBuildMCP simulator tests pass.
-- PR A: local-first progress actor, atomic per-book cache and durable pending pushes; offline retry, two-second flush coalescing, read-before-write last write wins, resume prompts, and confirmed imports.
-- Launch lists progress once and reads only changed files, with persisted etag/modified-date fingerprints. Newer-schema per-book envelopes are readable and protected against writes; dates use UTC ISO 8601 with milliseconds.
-- Re-link identity is reserved as null: Core must later supply BookIdentity. Shared state protocol methods explicitly throw until PR B (library, settings, collections, markers, metadata, stats); App integration should wait for B.
-- MobileBuildMCP simulator build and conflict/restore/offline/queue/schema/concurrency tests are passing.
+- PR A merged in #31: durable local-first progress, offline pulls/flushes, schema-guarded uploads, resume prompts and confirmed imports.
+- PR B: per-device launch heartbeats, explicit settings saves, whole-list collections, marker tombstones, metadata last write wins and additive per-device stats.
+- All shared saves persist and queue despite newer remote schemas; upload guards retain pending work. Collections advance the list save timestamp by at least one millisecond so deletions sync.
+- Local marker, metadata and stats caches use atomic per-book files, eagerly loaded at init. shared.json holds only library, settings, collections, cached/legacy devices, lastSeen and fingerprints. App should initialize off the main thread.
+- Re-link identity remains null pending a Core contract. Settings use last-flush-wins without a timestamp; heartbeats write only this device file, after 24 hours or a name change. CloudFileService has no conditional writes, so concurrent remote writes can race.
+- MobileBuildMCP simulator build and all 55 tests pass, including schema recovery, per-book file isolation, launch caching, concurrent device heartbeats, 24-hour/name throttling, legacy devices and pending-save safety.
+- Library restores are persisted as restore-only: flush adopts an existing server library without writing; explicit saves clear the flag and retain last-flush-wins. Collection restores already compare their unchanged timestamps against the latest remote list.
+- Missing root files preserve local values: library/collections queue restoration with unchanged list timestamps; settings upload only on explicit saves. Missing marker, tombstone, metadata, progress and stats files retain local data; own missing device entries recover on the next launch.
+- Launch fingerprints root JSON and device files conservatively; pending local edits survive reads, own root writes invalidate fingerprints, legacy device entries remain readable. Marker tombstones are kept forever; README FAQ explains why.
+- With 3 progress books, 1 marker, 1 metadata override and all root files present: first = 5 lists + 9 reads + 1 device heartbeat write; unchanged second within 24h = 5 lists + 0 reads + 0 writes.
 
 ## Phase 3: Progress UX
 

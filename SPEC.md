@@ -114,7 +114,8 @@ Store app data as small JSON files in a hidden folder on the user's storage:
 
 ```
 /.liliree/
-  library.json            Library folders, device list
+  library.json            Library folder list
+  devices/<deviceID>.json  Device identity and last seen
   settings.json           Reader preferences; typography only if sync is on
   collections.json        Collections and their book keys
   progress/<bookKey>.json

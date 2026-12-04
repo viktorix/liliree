@@ -15,6 +15,8 @@ public actor SyncEngine: ProgressSyncService {
     let device: DeviceIdentity
     let localDirectory: URL
     var records: [String: ProgressRecord]
+    var rootGenerations: [String: UUID] = [:]
+    var shared: SharedState
     private var flushTask: Task<Void, any Error>?
 
     /// Flush callers within this two-second window share one awaited push. This is a
@@ -46,6 +48,31 @@ public actor SyncEngine: ProgressSyncService {
                 ProgressRecord.self, from: Data(contentsOf: url))
         }
         records = loaded
+        let sharedURL = localDirectory.appendingPathComponent("shared.json")
+        if FileManager.default.fileExists(atPath: sharedURL.path) {
+            shared = try SyncJSON.decode(SharedState.self, from: Data(contentsOf: sharedURL))
+        } else {
+            shared = SharedState()
+        }
+        // Eagerly load durable per-book records, including pending queue revisions.
+        for kind in ["markers", "metadata", "stats"] {
+            let directory = localDirectory.appendingPathComponent(kind, isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where url.pathExtension == "json" {
+                let key = url.deletingPathExtension().lastPathComponent
+                let bytes = try Data(contentsOf: url)
+                switch kind {
+                case "markers":
+                    shared.markers[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<MarkerState>>.self, from: bytes)
+                case "metadata":
+                    shared.metadata[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<MetadataOverride>>.self, from: bytes)
+                default:
+                    let records = try SyncJSON.decode([String: QueuedValue<SyncEnvelope<[ReadingSession]>>].self, from: bytes)
+                    shared.stats.merge(records) { _, new in new }
+                }
+            }
+        }
     }
 
     public func progress(for bookKey: BookKey) throws -> ReadingProgress? {
@@ -86,6 +113,13 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     func pushPending() async throws {
+        var firstError: (any Error)?
+        do { try await pushProgressPending() } catch { firstError = error }
+        do { try await pushSharedPending() } catch { if firstError == nil { firstError = error } }
+        if let firstError { throw firstError }
+    }
+
+    private func pushProgressPending() async throws {
         var firstError: (any Error)?
         // Re-snapshot after each pass, including saves made during an upload.
         while true {
@@ -129,9 +163,19 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     public func pullOnLaunch() async throws {
+        var firstError: (any Error)?
+        do { try await pullProgressOnLaunch() }
+        catch CloudError.offline { return }
+        catch { firstError = error }
+        do { try await pullSharedOnLaunch() }
+        catch CloudError.offline { if let firstError { throw firstError }; return }
+        catch { if firstError == nil { firstError = error } }
+        if let firstError { throw firstError }
+    }
+
+    private func pullProgressOnLaunch() async throws {
         let items: [CloudItem]
         do { items = try await storage.listFolder(at: remotePath("progress")) }
-        catch CloudError.offline { return }
         catch CloudError.notFound {
             for (key, var record) in records {
                 record.remote = nil
@@ -162,7 +206,10 @@ public actor SyncEngine: ProgressSyncService {
                 record.fingerprint = fingerprint
                 if record.local == nil { record.local = remote.value }
                 try persist(record, for: key)
-            } catch CloudError.offline { return }
+            } catch CloudError.offline {
+                if let firstError { throw firstError }
+                throw CloudError.offline
+            }
             catch { if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
@@ -217,23 +264,6 @@ public enum SyncEngineError: Error, Equatable, Sendable {
     case localDirectoryScopeMismatch
     case invalidFileComponent(String)
     case mismatchedBookKey
-    /// These protocol operations arrive in the separate shared-state PR.
-    case sharedStateNotImplemented
-}
-
-// Explicit until PR B replaces these witnesses; never silently drop saves.
-extension SyncEngine {
-    public func library() throws -> SyncedLibrary? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ library: SyncedLibrary) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func settings() throws -> SyncedReaderSettings? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ settings: SyncedReaderSettings) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func marker(for bookKey: BookKey) throws -> StopMarker? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ marker: StopMarker) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func removeMarker(for bookKey: BookKey) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func metadataOverride(for bookKey: BookKey) throws -> MetadataOverride? { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ override: MetadataOverride) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func sessions(for bookKey: BookKey) throws -> [ReadingSession] { throw SyncEngineError.sharedStateNotImplemented }
-    public func append(_ session: ReadingSession) throws { throw SyncEngineError.sharedStateNotImplemented }
-    public func collections() throws -> [BookCollection] { throw SyncEngineError.sharedStateNotImplemented }
-    public func save(_ collections: [BookCollection]) throws { throw SyncEngineError.sharedStateNotImplemented }
+    case mismatchedDeviceID
+    case foreignDeviceSession
 }
