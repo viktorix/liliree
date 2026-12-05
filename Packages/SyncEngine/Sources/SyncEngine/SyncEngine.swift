@@ -18,6 +18,8 @@ public actor SyncEngine: ProgressSyncService {
     var rootGenerations: [String: UUID] = [:]
     var knownBookFolders = Set<String>()
     var knownStatsBooks = Set<String>()
+    var statsBooksWithFiles = Set<String>()
+    var relinkInterruption: RelinkInterruption?
     var statsMayExist: Bool?
     var shared: SharedState
     private var flushTask: Task<Void, any Error>?
@@ -82,6 +84,7 @@ public actor SyncEngine: ProgressSyncService {
                 }
             }
         }
+        try LinkReconciliation.reconcile(records: &records, shared: &shared, directory: localDirectory, device: device)
     }
 
     public func progress(for bookKey: BookKey) throws -> ReadingProgress? {
@@ -180,14 +183,19 @@ public actor SyncEngine: ProgressSyncService {
     public func pullOnLaunch() async throws {
         knownBookFolders = []
         knownStatsBooks = []
+        statsBooksWithFiles = []
         statsMayExist = nil
         var firstError: (any Error)?
+        var offline = false
         do { try await pullProgressOnLaunch() }
-        catch CloudError.offline { return }
+        catch CloudError.offline { offline = true }
         catch { firstError = error }
-        do { try await pullSharedOnLaunch() }
-        catch CloudError.offline { if let firstError { throw firstError }; return }
-        catch { if firstError == nil { firstError = error } }
+        if !offline {
+            do { try await pullSharedOnLaunch() }
+            catch CloudError.offline { /* Reconcile cached links even when offline. */ }
+            catch { if firstError == nil { firstError = error } }
+        }
+        do { try reconcileLinks() } catch { if firstError == nil { firstError = error } }
         if let firstError { throw firstError }
     }
 
@@ -269,7 +277,9 @@ public actor SyncEngine: ProgressSyncService {
         records[key] = record
     }
 
-    func validateComponent(_ component: String) throws {
+    func validateComponent(_ component: String) throws { try Self.validateFileComponent(component) }
+
+    nonisolated static func validateFileComponent(_ component: String) throws {
         guard !component.isEmpty, component != ".", component != "..",
               component.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || "-_".unicodeScalars.contains($0) })
         else { throw SyncEngineError.invalidFileComponent(component) }

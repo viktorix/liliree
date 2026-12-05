@@ -132,7 +132,7 @@ struct RelinkingTests {
         #expect(try await !a.hasSyncedData(for: key))
         await f.mock.addFolder("/.liliree/stats")
         try await a.pullOnLaunch()
-        #expect(try await a.hasSyncedData(for: key))
+        #expect(try await !a.hasSyncedData(for: key))
         #expect(try await a.sessions(for: key).isEmpty)
         #expect(try await !a.hasSyncedData(for: key))
         await f.mock.setFailure(.offline)

@@ -14,23 +14,11 @@ extension SyncEngine {
     }
 
     func cachedIdentity(_ key: String) -> BookIdentity? {
-        if let identity = shared.markers[key]?.value?.identity { return identity }
-        if let identity = shared.metadata[key]?.value?.identity { return identity }
-        let stats = shared.stats.sorted(by: { $0.key < $1.key }).filter { $0.key.hasPrefix(key + "/") }
-        for entry in stats {
-            if let identity = entry.value.value?.identity { return identity }
-        }
-        if let identity = shared.links?[key]?.value?.identity { return identity }
-        if let identity = records[key]?.remote?.identity { return identity }
-        if let identity = shared.markers[key]?.remoteIdentity { return identity }
-        if let identity = shared.metadata[key]?.remoteIdentity { return identity }
-        return stats.compactMap { $0.value.remoteIdentity }.first
+        LinkReconciliation.cachedIdentity(key, records: records, shared: shared)
     }
 
     private func latestProgress(_ key: String) -> ReadingProgress? {
-        let record = records[key]
-        guard let remote = record?.remote?.value else { return record?.local }
-        return remote.isNewer(than: record?.local) ? remote : record?.local
+        LinkReconciliation.latestProgress(key, records: records)
     }
 
     public func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate] {
@@ -62,36 +50,33 @@ extension SyncEngine {
     public func hasSyncedData(for bookKey: BookKey) async throws -> Bool {
         let key = bookKey.rawValue
         try validateComponent(key)
-        if records[key]?.local != nil || records[key]?.remote != nil
-            || shared.markers[key]?.value != nil || shared.metadata[key]?.value != nil { return true }
-        if !linkedKeys(key).allSatisfy({ cachedSessions($0).isEmpty }) { return true }
-        // A failed/unattempted listing is uncertainty, never permission to overwrite.
-        guard knownBookFolders.isSuperset(of: ["progress", "markers", "metadata", "links"]) else { return true }
-        for linked in linkedKeys(key) where !knownStatsBooks.contains(linked) {
-            if statsMayExist != false { return true }
+        while true {
+            let linked = linkedKeys(key)
+            if records[key]?.local != nil || records[key]?.remote != nil
+                || shared.markers[key]?.value != nil || shared.metadata[key]?.value != nil { return true }
+            if linked.contains(where: { !cachedSessions($0).isEmpty || statsBooksWithFiles.contains($0) }) { return true }
+            // Failed/unattempted state listings remain uncertainty.
+            guard knownBookFolders.isSuperset(of: ["progress", "markers", "metadata", "links"]) else { return true }
+            guard statsMayExist != false,
+                  let unknown = linked.sorted().first(where: { !knownStatsBooks.contains($0) }) else { return false }
+            do {
+                try validateComponent(unknown)
+                let files: [CloudItem]
+                do { files = try await storage.listFolder(at: remotePath("stats/\(unknown)")) }
+                catch CloudError.notFound { files = [] }
+                knownStatsBooks.insert(unknown)
+                // Any entry is evidence of data, even if it cannot be decoded by this version.
+                if !files.isEmpty { statsBooksWithFiles.insert(unknown) }
+            } catch { return true }
+            // Recheck current local state and links after suspension, including new saves/links.
         }
-        return false
     }
 
     public func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {
         try validateComponent(newKey.rawValue)
         try validateComponent(previousKey.rawValue)
         guard newKey != previousKey else { return }
-        let new = newKey.rawValue, old = previousKey.rawValue
-        if var progress = latestProgress(old), progress.isNewer(than: latestProgress(new)) {
-            progress.bookKey = newKey
-            try save(progress)
-        }
-        if var marker = shared.markers[old]?.value?.value,
-           shared.markers[new]?.value == nil || marker.updatedAt > shared.markers[new]!.value!.value.updatedAt {
-            marker.marker?.bookKey = newKey
-            try queueMarker(marker, key: newKey)
-        }
-        if var metadata = shared.metadata[old]?.value?.value,
-           shared.metadata[new]?.value == nil || metadata.updatedAt > shared.metadata[new]!.value!.value.updatedAt {
-            metadata.bookKey = newKey
-            try save(metadata)
-        }
+        let new = newKey.rawValue
         var record = shared.links?[new] ?? .init()
         var previous = record.value?.value.previousKeys ?? []
         if !previous.contains(previousKey) {
@@ -103,15 +88,19 @@ extension SyncEngine {
             next.links?[new] = record
             try persistShared(next, bookFile: "links/" + new)
         }
+        if case .afterLink = relinkInterruption { throw RelinkInterruption.afterLink }
+        try reconcileLinks()
+    }
+
+    func setRelinkInterruption(_ interruption: RelinkInterruption?) { relinkInterruption = interruption }
+
+    func reconcileLinks() throws {
+        try LinkReconciliation.reconcile(records: &records, shared: &shared, directory: localDirectory,
+                                         device: device, interruptAfterProgress: relinkInterruption == .afterProgress)
     }
 
     func linkedKeys(_ key: String) -> Set<String> {
-        var visited = Set<String>(), remaining = [key]
-        while let next = remaining.popLast() {
-            guard visited.insert(next).inserted else { continue }
-            remaining += shared.links?[next]?.value?.value.previousKeys.map(\.rawValue) ?? []
-        }
-        return visited
+        LinkReconciliation.linkedKeys(key, shared: shared)
     }
 
     func refreshLinks() async throws {
