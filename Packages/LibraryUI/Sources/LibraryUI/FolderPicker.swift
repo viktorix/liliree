@@ -5,20 +5,30 @@ import SwiftUI
 /// Browse the user's storage and choose a library folder. End-to-end encrypted folders
 /// are shown but can't be opened or chosen.
 public struct FolderPicker: View {
+    /// What the chosen folder is for.
+    public enum Purpose {
+        /// Adds a library folder.
+        case library
+        /// Chooses the folder sync uses. The storage root can't be chosen.
+        case sync(current: String, choose: @MainActor (String) -> Void)
+    }
+
     private let store: LibraryStore
+    private let purpose: Purpose
     @Binding private var isPresented: Bool
     @State private var path: [String] = []
 
-    public init(store: LibraryStore, isPresented: Binding<Bool>) {
+    public init(store: LibraryStore, purpose: Purpose = .library, isPresented: Binding<Bool>) {
         self.store = store
+        self.purpose = purpose
         _isPresented = isPresented
     }
 
     public var body: some View {
         NavigationStack(path: $path) {
-            FolderList(store: store, folder: "/", isPresented: $isPresented)
+            FolderList(store: store, purpose: purpose, folder: "/", isPresented: $isPresented)
                 .navigationDestination(for: String.self) { folder in
-                    FolderList(store: store, folder: folder, isPresented: $isPresented)
+                    FolderList(store: store, purpose: purpose, folder: folder, isPresented: $isPresented)
                 }
         }
     }
@@ -26,6 +36,7 @@ public struct FolderPicker: View {
 
 private struct FolderList: View {
     let store: LibraryStore
+    let purpose: FolderPicker.Purpose
     let folder: String
     @Binding var isPresented: Bool
 
@@ -48,7 +59,10 @@ private struct FolderList: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(String(localized: "Choose", bundle: .module)) {
                         isPresented = false
-                        Task { await store.addFolder(folder) }
+                        switch purpose {
+                        case .library: Task { await store.addFolder(folder) }
+                        case let .sync(_, choose): choose(folder)
+                        }
                     }
                     .disabled(!canChoose)
                 }
@@ -85,6 +99,20 @@ private struct FolderList: View {
                             }
                             .foregroundStyle(.secondary)
                             .accessibilityElement(children: .combine)
+                        } else if let reason = blockedReason(inside: item.path) {
+                            // Every folder in here overlaps: no point opening it.
+                            Label {
+                                VStack(alignment: .leading) {
+                                    Text(item.name)
+                                    Text(reason)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                Image(systemName: "folder")
+                            }
+                            .foregroundStyle(.secondary)
+                            .accessibilityElement(children: .combine)
                         } else {
                             NavigationLink(value: item.path) {
                                 Label(item.name, systemImage: "folder")
@@ -92,11 +120,7 @@ private struct FolderList: View {
                         }
                     }
                 } footer: {
-                    if store.folders.contains(folder) {
-                        Text("This folder is already in your library.", bundle: .module)
-                    } else {
-                        Text("Books in this folder and its subfolders will appear in your library.", bundle: .module)
-                    }
+                    footer
                 }
             }
             .overlay {
@@ -107,9 +131,51 @@ private struct FolderList: View {
         }
     }
 
+    @ViewBuilder
+    private var footer: some View {
+        switch purpose {
+        case .library:
+            if store.folders.contains(folder) {
+                Text("This folder is already in your library.", bundle: .module)
+            } else if let reason = store.canAddFolder(folder)?.errorDescription {
+                Text(reason)
+            } else {
+                Text("Books in this folder and its subfolders will appear in your library.", bundle: .module)
+            }
+        case let .sync(current, _):
+            if folder == "/" {
+                Text("Choose a folder for Liliree's sync data. It can't be the top level of your storage.", bundle: .module)
+            } else if folder == current {
+                Text("Sync already uses this folder.", bundle: .module)
+            } else if let reason = SyncController.syncFolderProblem(folder, libraryFolders: store.folders)?.errorDescription {
+                Text(reason)
+            } else {
+                Text("Liliree keeps your reading positions and settings in this folder.", bundle: .module)
+            }
+        }
+    }
+
     private var canChoose: Bool {
         guard case .loaded = state else { return false }
-        return !store.folders.contains(folder)
+        switch purpose {
+        case .library:
+            return !store.folders.contains(folder) && store.canAddFolder(folder) == nil
+        case let .sync(current, _):
+            return folder != "/" && folder != current
+                && SyncController.syncFolderProblem(folder, libraryFolders: store.folders) == nil
+        }
+    }
+
+    /// Why no folder at or inside `path` can be chosen, or `nil` if some can.
+    private func blockedReason(inside path: String) -> String? {
+        switch purpose {
+        case .library:
+            guard let syncFolder = store.syncFolder(), FolderOverlap.isInside(path, syncFolder) else { return nil }
+            return FolderOverlapError.libraryFolderOverlapsSyncFolder(path).errorDescription
+        case .sync:
+            // A sync folder may be inside a library folder, so some folder in here can always be chosen.
+            return nil
+        }
     }
 
     private func load() async {

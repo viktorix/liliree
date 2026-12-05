@@ -9,6 +9,7 @@ import Foundation
 /// <root>/local/<deviceID>.saved-keys.json               Books saved to while signed out
 /// <root>/<account>/configuration.json                   This device's sync folder and typography toggle
 /// <root>/<account>/<folder>/<deviceID>/                 The account's engine store
+/// <root>/<account>/<folder>/folder-sync.json            Whether this device joined that folder's library list
 /// <root>/<account>/<folder>/<deviceID>.copied-from-local.json   What was copied in from the signed-out store
 /// ```
 ///
@@ -97,6 +98,45 @@ public struct SyncDirectory: Sendable {
         guard let data = try? Data(contentsOf: file) else { return SyncConfiguration() }
         // An unreadable file keeps the default rather than guessing a folder.
         return (try? JSONDecoder().decode(SyncConfiguration.self, from: data)) ?? SyncConfiguration()
+    }
+
+    // MARK: Folder-list sync
+
+    private struct FolderSyncState: Codable {
+        var joined: Bool
+    }
+
+    /// Whether this device has joined folder-list sync for the account and sync folder: it has
+    /// applied or published that folder's `library.json` at least once. Until then, its own
+    /// folders are merged in rather than replaced. Each sync folder has its own list, so
+    /// changing the sync folder starts not-joined there.
+    public func hasJoinedFolderSync(_ account: CloudAccount, folderPath: String) -> Bool {
+        migrateAccountFolderSyncFlag(account)
+        let file = folderSyncFile(account: account, folderPath: folderPath)
+        guard let data = try? Data(contentsOf: file) else { return false }
+        return (try? JSONDecoder().decode(FolderSyncState.self, from: data))?.joined ?? false
+    }
+
+    public func markJoinedFolderSync(_ account: CloudAccount, folderPath: String) throws {
+        let file = folderSyncFile(account: account, folderPath: folderPath)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(FolderSyncState(joined: true)).write(to: file, options: .atomic)
+    }
+
+    private func folderSyncFile(account: CloudAccount, folderPath: String) -> URL {
+        folderDirectory(account: account, folderPath: folderPath).appending(path: "folder-sync.json")
+    }
+
+    /// An earlier build kept one flag per account (`<account>/folder-sync.json`). It counts as
+    /// joined for the sync folder configured at the time; other folders start not-joined.
+    private func migrateAccountFolderSyncFlag(_ account: CloudAccount) {
+        let legacy = accountDirectory(account).appending(path: "folder-sync.json")
+        guard let data = try? Data(contentsOf: legacy) else { return }
+        if (try? JSONDecoder().decode(FolderSyncState.self, from: data))?.joined == true {
+            // Kept if this fails, so the next read tries again.
+            guard (try? markJoinedFolderSync(account, folderPath: configuration(for: account).folderPath)) != nil else { return }
+        }
+        try? FileManager.default.removeItem(at: legacy)
     }
 
     public func save(_ configuration: SyncConfiguration, for account: CloudAccount) throws {

@@ -11,8 +11,9 @@ import UIKit
 struct LilireeApp: App {
     @State private var accounts: AccountStore
     @State private var library: LibraryStore
-    @State private var readerSettings = ReaderSettings()
+    @State private var readerSettings: ReaderSettings
     @State private var sync: SyncController
+    @State private var typography: TypographySync
     private let backend: Backend
     private let login: any CloudLoginService
 
@@ -30,20 +31,40 @@ struct LilireeApp: App {
             // Server books left from an earlier sign-in (or the mock era) can't be reached.
             library.removeServerLibrary()
         }
+        let sync = Self.makeSync(backend: backend)
+        let readerSettings = ReaderSettings()
+        let typography = TypographySync(
+            settings: readerSettings,
+            sync: sync.service,
+            isEnabled: { sync.configuration?.syncTypography ?? false },
+            setEnabled: { try sync.setSyncTypography($0) },
+            serverHasSettings: { await sync.serverHasFile("settings.json") }
+        )
+        readerSettings.onUserChange = { typography.userChanged($0) }
+        Self.syncFolders(of: library, with: sync)
         _accounts = State(initialValue: accounts)
         _library = State(initialValue: library)
-        _sync = State(initialValue: Self.makeSync(backend: backend))
+        _sync = State(initialValue: sync)
+        _readerSettings = State(initialValue: readerSettings)
+        _typography = State(initialValue: typography)
+    }
+
+    /// Folders the user adds or removes go to `library.json`; the library stays clear of the sync folder.
+    private static func syncFolders(of library: LibraryStore, with sync: SyncController) {
+        library.onFoldersEdited = { folders in Task { await sync.saveEditedFolders(folders) } }
+        library.syncFolder = { sync.configuration?.folderPath }
     }
 
     var body: some Scene {
         WindowGroup {
             RootView(
                 library: library, accounts: accounts, login: login,
-                readerSettings: readerSettings, sync: sync, mockCloud: backend.mockCloud
+                readerSettings: readerSettings, sync: sync, typography: typography, mockCloud: backend.mockCloud
             )
                 .onChange(of: accounts.account) { _, account in
                     // Signed in or out: the library and sync talk to the new account (or none).
                     let newLibrary = Self.makeLibrary(cloud: backend.cloud(for: account))
+                    Self.syncFolders(of: newLibrary, with: sync)
                     library = newLibrary
                     Task { await sync.setAccount(account, books: newLibrary.books) }
                 }
@@ -134,6 +155,7 @@ struct RootView: View {
     let login: any CloudLoginService
     let readerSettings: ReaderSettings
     let sync: SyncController
+    let typography: TypographySync
     let mockCloud: MockCloudFileService?
 
     @Environment(\.scenePhase) private var scenePhase
@@ -157,6 +179,13 @@ struct RootView: View {
             }
         }
         .task { await sync.setAccount(accounts.account, books: library.books) }
+        .onChange(of: sync.accountPulls) {
+            // After each launch pull: the synced folder list (merged the first time), then typography if it's on.
+            Task {
+                await sync.applyLibraryFolders(to: library)
+                await typography.applyAfterLaunch()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .inactive, .background: sync.flushInBackground()
@@ -173,7 +202,7 @@ struct RootView: View {
             if new.isEmpty, !old.isEmpty { sync.flushInBackground() }
         }
         .sheet(isPresented: $showingSettings) {
-            SettingsView(library: library, accounts: accounts, login: login, readerSettings: readerSettings, sync: sync)
+            SettingsView(library: library, accounts: accounts, login: login, readerSettings: readerSettings, sync: sync, typography: typography)
         }
         .sheet(isPresented: $showingSignIn) {
             SignInView(login: login) { accounts.signedIn($0) }
@@ -261,6 +290,7 @@ struct SettingsView: View {
     let login: any CloudLoginService
     @Bindable var readerSettings: ReaderSettings
     let sync: SyncController
+    let typography: TypographySync
     @Environment(\.dismiss) private var dismiss
     @State private var showingSignIn = false
     @State private var confirmingSignOut = false
@@ -291,6 +321,9 @@ struct SettingsView: View {
                         } label: {
                             LabeledContent("Library Folders", value: library.folders.count, format: .number)
                         }
+                    }
+                    if let configuration = sync.configuration {
+                        SyncSettingsSection(configuration: configuration, library: library, sync: sync, typography: typography)
                     }
                 }
                 Section {

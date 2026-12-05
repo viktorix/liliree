@@ -153,7 +153,20 @@ public final class ReaderSettings {
         didSet {
             guard preferences != oldValue, let data = try? JSONEncoder().encode(preferences) else { return }
             defaults.set(data, forKey: Self.key)
+            if !applyingSynced { onUserChange?(preferences) }
         }
+    }
+
+    /// Called when the user changes a preference, so it can be synced. Not called for
+    /// preferences that came from sync (`applySynced`).
+    @ObservationIgnored public var onUserChange: (@MainActor (ReaderPreferences) -> Void)?
+    @ObservationIgnored private var applyingSynced = false
+
+    /// Uses preferences from sync without reporting them as a user change.
+    public func applySynced(_ preferences: ReaderPreferences) {
+        applyingSynced = true
+        defer { applyingSynced = false }
+        self.preferences = preferences
     }
 
     @ObservationIgnored private let defaults: UserDefaults

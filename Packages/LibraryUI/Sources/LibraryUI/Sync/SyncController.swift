@@ -39,6 +39,17 @@ public final class SyncController {
     public private(set) var needsUpdate = false
     /// The last sync problem other than being offline, for a status line in Settings.
     public private(set) var lastError: String?
+    /// This device's sync configuration for the signed-in account, while its engine runs.
+    /// `nil` while signed out or when the account's engine couldn't start.
+    public private(set) var configuration: SyncConfiguration?
+    /// Synced library folders not used on this device because they overlap its sync folder.
+    public private(set) var skippedFolders: [String] = []
+    /// This device's library folders that are its sync folder or inside it, set up before that
+    /// was refused. Kept, but shown in Settings so the user can fix it.
+    public private(set) var conflictingFolders: [String] = []
+    /// Counts launch pulls finished by an account's engine. Watch it to apply synced state
+    /// (library folders, typography) after each one.
+    public private(set) var accountPulls = 0
 
     /// Lines for Settings, most important first.
     public var statusLines: [String] {
@@ -46,6 +57,12 @@ public final class SyncController {
         if let unavailableReason { lines.append(unavailableReason) }
         if needsUpdate { lines.append(String(localized: "Update Liliree to keep syncing.", bundle: .module)) }
         if let lastError { lines.append(lastError) }
+        for folder in conflictingFolders {
+            lines.append(String(localized: "The library folder \(folder) is your sync folder or inside it. Choose a different sync folder, or remove that library folder.", bundle: .module))
+        }
+        for folder in skippedFolders {
+            lines.append(String(localized: "The library folder \(folder) isn't used on this device because it's the sync folder or inside it.", bundle: .module))
+        }
         return lines
     }
 
@@ -62,7 +79,7 @@ public final class SyncController {
 
     private struct AccountEngine {
         let account: CloudAccount
-        let configuration: SyncConfiguration
+        var configuration: SyncConfiguration
         let engine: any ProgressSyncService
     }
 
@@ -164,6 +181,9 @@ public final class SyncController {
         let keys = books.compactMap(\.key) + SyncServiceProxy.loggedKeys(at: keyLog).map(BookKey.init(rawValue:))
         let leaving = accountEngine
         accountEngine = nil
+        configuration = nil
+        skippedFolders = []
+        conflictingFolders = []
 
         if account == nil, let leaving {
             // Books on This Device stay readable while signed out: give them the account's newer state.
@@ -180,8 +200,9 @@ public final class SyncController {
         unavailableReason = nil
         if let account {
             do {
-                let created = try await createAccountEngine(account, device: device)
+                let created = try await createAccountEngine(account, configuration: directory.configuration(for: account), device: device)
                 accountEngine = created
+                configuration = created.configuration
                 next = created.engine
                 if FileManager.default.fileExists(atPath: directory.localOnlyStore(device: device).path),
                    let local = await signedOutEngine(device: device) {
@@ -207,8 +228,7 @@ public final class SyncController {
         launchPull = Task { await self.pullOnLaunch(next) }
     }
 
-    private func createAccountEngine(_ account: CloudAccount, device: DeviceIdentity) async throws -> AccountEngine {
-        let configuration = directory.configuration(for: account)
+    private func createAccountEngine(_ account: CloudAccount, configuration: SyncConfiguration, device: DeviceIdentity) async throws -> AccountEngine {
         let store = directory.store(account: account, folderPath: configuration.folderPath, device: device)
         let directory = directory
         let storage = storage
@@ -250,6 +270,112 @@ public final class SyncController {
             try await engine.pullOnLaunch()
         } catch {
             record(error)
+        }
+        // Offline pulls return normally; the cached state is still the best answer to apply.
+        if let accountEngine, accountEngine.engine as AnyObject === engine as AnyObject {
+            accountPulls += 1
+        }
+    }
+
+    // MARK: Shared settings
+
+    /// Applies the synced library folder list after a launch pull. The first time on this
+    /// device and account, its folders are merged with the synced ones (see `LibraryFolderSync`).
+    public func applyLibraryFolders(to library: LibraryStore) async {
+        guard let accountEngine else { return }
+        let account = accountEngine.account
+        let folder = accountEngine.configuration.folderPath
+        let joined = directory.hasJoinedFolderSync(account, folderPath: folder)
+        let outcome = await LibraryFolderSync.afterLaunch(
+            library: library, sync: accountEngine.engine, joined: joined,
+            syncFolder: accountEngine.configuration.folderPath
+        ) { await self.serverHasFile("library.json") }
+        // Not saved: the next launch merges again, which only adds folders.
+        if outcome.joined, !joined { try? directory.markJoinedFolderSync(account, folderPath: folder) }
+        skippedFolders = outcome.skipped
+        conflictingFolders = library.folders.filter { FolderOverlap.conflicts(libraryFolder: $0, syncFolder: folder) }
+    }
+
+    /// Saves folders the user edited, while signed in. Signed out there's no folder list to sync.
+    public func saveEditedFolders(_ folders: [String]) async {
+        guard let accountEngine else { return }
+        let engine = accountEngine.engine
+        conflictingFolders = folders.filter { FolderOverlap.conflicts(libraryFolder: $0, syncFolder: accountEngine.configuration.folderPath) }
+        await LibraryFolderSync.saveEdited(folders, to: engine)
+    }
+
+    /// Whether the sync folder on the server has a file, such as `library.json`. `nil` if that
+    /// can't be told (offline, signed out, a server problem): callers then leave both sides alone.
+    public func serverHasFile(_ name: String) async -> Bool? {
+        guard let accountEngine else { return nil }
+        let folder = accountEngine.configuration.folderPath
+        do {
+            let storage = try storage(accountEngine.account, accountEngine.configuration)
+            let items = try await storage.listFolder(at: folder)
+            return items.contains { $0.path == folder + "/" + name }
+        } catch CloudError.notFound {
+            return false
+        } catch {
+            return nil
+        }
+    }
+
+    /// Turns typography sync on or off for this device and account. Stored on this device only.
+    public func setSyncTypography(_ enabled: Bool) throws {
+        guard var accountEngine else { return }
+        accountEngine.configuration.syncTypography = enabled
+        try directory.save(accountEngine.configuration, for: accountEngine.account)
+        self.accountEngine = accountEngine
+        configuration = accountEngine.configuration
+    }
+
+    /// Checks a folder for syncing: a valid path (not `/`), not end-to-end encrypted or inside
+    /// such a folder, and not a library folder or containing one. Returns the configuration to use.
+    public func validateSyncFolder(_ path: String, libraryFolders: [String]) async throws -> SyncConfiguration {
+        guard let accountEngine else { throw CloudError.unauthorized }
+        let candidate = try SyncConfiguration(folderPath: path, syncTypography: accountEngine.configuration.syncTypography)
+        if let reason = Self.syncFolderProblem(candidate.folderPath, libraryFolders: libraryFolders) { throw reason }
+        try await candidate.validateFolder(using: storage(accountEngine.account, candidate))
+        return candidate
+    }
+
+    /// Moves sync to another folder on the same account. The current engine uploads what's
+    /// pending first; then a new engine starts for the new folder, with its own local store.
+    /// Nothing is copied between folders; the old folder's data stays where it is. If the new
+    /// engine can't start, sync stays on the old folder and this throws.
+    public func changeSyncFolder(to path: String, libraryFolders: [String]) async throws {
+        let candidate = try await validateSyncFolder(path, libraryFolders: libraryFolders)
+        let previous = transition
+        let result = Task { @MainActor () -> Result<Void, any Error> in
+            await previous?.value
+            return await self.switchFolder(to: candidate)
+        }
+        transition = Task { _ = await result.value }
+        try await result.value.get()
+    }
+
+    /// Why a folder can't be the sync folder because of the library folders, or `nil`: it can't
+    /// be a library folder or contain one. Inside a library folder is fine; the scan skips it.
+    public static func syncFolderProblem(_ path: String, libraryFolders: [String]) -> FolderOverlapError? {
+        libraryFolders.contains { FolderOverlap.conflicts(libraryFolder: $0, syncFolder: path) } ? .syncFolderOverlapsLibrary(path) : nil
+    }
+
+    private func switchFolder(to candidate: SyncConfiguration) async -> Result<Void, any Error> {
+        guard let old = accountEngine, let device, candidate.folderPath != old.configuration.folderPath else { return .success(()) }
+        await service.suspend()
+        await flush(old.engine)
+        do {
+            let created = try await createAccountEngine(old.account, configuration: candidate, device: device)
+            try directory.save(candidate, for: old.account)
+            accountEngine = created
+            configuration = candidate
+            current = created.engine
+            await service.use(created.engine)
+            launchPull = Task { await self.pullOnLaunch(created.engine) }
+            return .success(())
+        } catch {
+            await service.use(old.engine)
+            return .failure(error)
         }
     }
 
