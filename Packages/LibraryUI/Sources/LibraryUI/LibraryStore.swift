@@ -72,6 +72,9 @@ public final class LibraryStore {
     /// The sync folder in use, if any. Library folders can't overlap it, and the scan never
     /// walks into it.
     @ObservationIgnored public var syncFolder: @MainActor () -> String? = { nil }
+    /// Called when a book gets a key it didn't have: its first download, a changed file, or a
+    /// file opened from another app. The book may continue an earlier key (re-linking).
+    @ObservationIgnored public var onNewKey: (@MainActor (Book) -> Void)?
 
     /// Folder listings run this many requests at once.
     private static let listingConcurrency = 6
@@ -341,6 +344,8 @@ public final class LibraryStore {
         ready.localFileURL = destination
         try await describe(&ready)
         update(ready)
+        // Identical bytes keep their key; only a new key can continue an earlier one.
+        if ready.key != nil, ready.key != book.key { onNewKey?(ready) }
         return ready
     }
 
@@ -395,6 +400,7 @@ public final class LibraryStore {
         books.append(book)
         sortBooks()
         save()
+        onNewKey?(book)
         return book
     }
 

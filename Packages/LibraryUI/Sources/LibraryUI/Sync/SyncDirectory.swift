@@ -7,9 +7,11 @@ import Foundation
 /// ```
 /// <root>/local/<deviceID>/                              Signed out: saves stay on this device
 /// <root>/local/<deviceID>.saved-keys.json               Books saved to while signed out
+/// <root>/local/<deviceID>.relink-pending.json           New keys waiting for a re-link check, signed out
 /// <root>/<account>/configuration.json                   This device's sync folder and typography toggle
 /// <root>/<account>/<folder>/<deviceID>/                 The account's engine store
 /// <root>/<account>/<folder>/folder-sync.json            Whether this device joined that folder's library list
+/// <root>/<account>/<folder>/relink-pending.json         New keys waiting for a re-link check or answer
 /// <root>/<account>/<folder>/<deviceID>.copied-from-local.json   What was copied in from the signed-out store
 /// ```
 ///
@@ -41,6 +43,18 @@ public struct SyncDirectory: Sendable {
     func signedOutKeyLog(device: DeviceIdentity) -> URL {
         root.appending(path: "local", directoryHint: .isDirectory)
             .appending(path: Self.safeComponent(device.id) + ".saved-keys.json")
+    }
+
+    /// New keys waiting for a re-link check, for an account and sync folder. Keys are only ever
+    /// checked against the data they were computed for.
+    public func relinkPendingFile(account: CloudAccount, folderPath: String) -> URL {
+        folderDirectory(account: account, folderPath: folderPath).appending(path: "relink-pending.json")
+    }
+
+    /// New keys waiting for a re-link check while signed out.
+    public func signedOutRelinkPendingFile(device: DeviceIdentity) -> URL {
+        root.appending(path: "local", directoryHint: .isDirectory)
+            .appending(path: Self.safeComponent(device.id) + ".relink-pending.json")
     }
 
     /// The store for an account, sync folder and device.
