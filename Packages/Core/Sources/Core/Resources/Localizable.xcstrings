@@ -1,5 +1,7 @@
 {
   "sourceLanguage" : "en",
-  "strings" : {},
+  "strings" : {
+    "Update Liliree to keep syncing." : {}
+  },
   "version" : "1.0"
 }

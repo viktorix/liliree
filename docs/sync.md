@@ -336,7 +336,7 @@ and are read again next launch without advancing change tracking.
 - Versioned files carry `schemaVersion`, a number identifying the JSON format the writer understands.
 - From the first TestFlight build on, any new field or new value (a new font, say) in a synced file means a new schema version. Before that, no app version has shipped, so additive fields keep version 1.
 - An older engine can read compatible fields from a newer file. If the payload cannot decode, the read fails and preserves local data. The upload guard reads the version header first, even if the rest cannot decode.
-- An older engine refuses to replace a newer format with the error "Update Liliree to keep syncing settings." The change stays queued until the remote format is supported. Updating the app is the normal way to resolve this.
+- An older engine refuses to replace a newer format with the error "Update Liliree to keep syncing." The change stays queued until the remote format is supported. Updating the app is the normal way to resolve this.
 - Local saves still work in the older app; only uploads wait.
 - Device files (`devices/<deviceID>.json`) have no schema version. They hold display identity and last-seen time, not reading state. The error text above is the current Core message for all versioned sync data; the App still needs to display it.
 

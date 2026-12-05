@@ -104,7 +104,7 @@ import Testing
         #expect(throws: error) {
             try SyncedReaderSettings().encodedForWrite(replacing: Data(#"{"schemaVersion":2,"font":{"new":"shape"}}"#.utf8))
         }
-        #expect(error.localizedDescription == "Update Liliree to keep syncing settings.")
+        #expect(error.localizedDescription == "Update Liliree to keep syncing.")
 
         let sync = MockProgressSyncService(library: library, settings: settings)
         await #expect(throws: error) { try await sync.save(SyncedReaderSettings()) }

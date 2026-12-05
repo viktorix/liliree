@@ -35,7 +35,7 @@ public enum SyncSchemaError: Equatable, Sendable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .newerSchema:
-            String(localized: "Update Liliree to keep syncing settings.", bundle: .module)
+            String(localized: "Update Liliree to keep syncing.", bundle: .module)
         case .newerSetupSchema:
             String(localized: "Update Liliree to use this device setup code.", bundle: .module)
         }
