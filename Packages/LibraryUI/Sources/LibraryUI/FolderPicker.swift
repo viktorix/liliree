@@ -99,6 +99,20 @@ private struct FolderList: View {
                             }
                             .foregroundStyle(.secondary)
                             .accessibilityElement(children: .combine)
+                        } else if let reason = blockedReason(inside: item.path) {
+                            // Every folder in here overlaps: no point opening it.
+                            Label {
+                                VStack(alignment: .leading) {
+                                    Text(item.name)
+                                    Text(reason)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                Image(systemName: "folder")
+                            }
+                            .foregroundStyle(.secondary)
+                            .accessibilityElement(children: .combine)
                         } else {
                             NavigationLink(value: item.path) {
                                 Label(item.name, systemImage: "folder")
@@ -123,6 +137,8 @@ private struct FolderList: View {
         case .library:
             if store.folders.contains(folder) {
                 Text("This folder is already in your library.", bundle: .module)
+            } else if let reason = store.canAddFolder(folder)?.errorDescription {
+                Text(reason)
             } else {
                 Text("Books in this folder and its subfolders will appear in your library.", bundle: .module)
             }
@@ -131,6 +147,8 @@ private struct FolderList: View {
                 Text("Choose a folder for Liliree's sync data. It can't be the top level of your storage.", bundle: .module)
             } else if folder == current {
                 Text("Sync already uses this folder.", bundle: .module)
+            } else if let reason = SyncController.syncFolderProblem(folder, libraryFolders: store.folders)?.errorDescription {
+                Text(reason)
             } else {
                 Text("Liliree keeps your reading positions and settings in this folder.", bundle: .module)
             }
@@ -140,8 +158,23 @@ private struct FolderList: View {
     private var canChoose: Bool {
         guard case .loaded = state else { return false }
         switch purpose {
-        case .library: return !store.folders.contains(folder)
-        case let .sync(current, _): return folder != "/" && folder != current
+        case .library:
+            return !store.folders.contains(folder) && store.canAddFolder(folder) == nil
+        case let .sync(current, _):
+            return folder != "/" && folder != current
+                && SyncController.syncFolderProblem(folder, libraryFolders: store.folders) == nil
+        }
+    }
+
+    /// Why no folder at or inside `path` can be chosen, or `nil` if some can.
+    private func blockedReason(inside path: String) -> String? {
+        switch purpose {
+        case .library:
+            guard let syncFolder = store.syncFolder(), FolderOverlap.isInside(path, syncFolder) else { return nil }
+            return FolderOverlapError.libraryFolderOverlapsSyncFolder(path).errorDescription
+        case .sync:
+            guard store.folders.contains(where: { FolderOverlap.isInside(path, $0) }) else { return nil }
+            return FolderOverlapError.syncFolderOverlapsLibrary(path).errorDescription
         }
     }
 

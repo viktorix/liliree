@@ -49,9 +49,10 @@ struct LilireeApp: App {
         _typography = State(initialValue: typography)
     }
 
-    /// Folders the user adds or removes go to `library.json`.
+    /// Folders the user adds or removes go to `library.json`; the library stays clear of the sync folder.
     private static func syncFolders(of library: LibraryStore, with sync: SyncController) {
         library.onFoldersEdited = { folders in Task { await sync.saveEditedFolders(folders) } }
+        library.syncFolder = { sync.configuration?.folderPath }
     }
 
     var body: some Scene {
@@ -179,11 +180,9 @@ struct RootView: View {
         }
         .task { await sync.setAccount(accounts.account, books: library.books) }
         .onChange(of: sync.accountPulls) {
-            // After each launch pull: the synced folder list wins, then typography if it's on.
+            // After each launch pull: the synced folder list (merged the first time), then typography if it's on.
             Task {
-                await LibraryFolderSync.afterLaunch(library: library, sync: sync.service) {
-                    await sync.serverHasFile("library.json")
-                }
+                await sync.applyLibraryFolders(to: library)
                 await typography.applyAfterLaunch()
             }
         }

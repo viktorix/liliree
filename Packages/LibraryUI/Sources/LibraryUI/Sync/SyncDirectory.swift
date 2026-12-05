@@ -8,6 +8,7 @@ import Foundation
 /// <root>/local/<deviceID>/                              Signed out: saves stay on this device
 /// <root>/local/<deviceID>.saved-keys.json               Books saved to while signed out
 /// <root>/<account>/configuration.json                   This device's sync folder and typography toggle
+/// <root>/<account>/folder-sync.json                     Whether this device has joined folder-list sync
 /// <root>/<account>/<folder>/<deviceID>/                 The account's engine store
 /// <root>/<account>/<folder>/<deviceID>.copied-from-local.json   What was copied in from the signed-out store
 /// ```
@@ -97,6 +98,27 @@ public struct SyncDirectory: Sendable {
         guard let data = try? Data(contentsOf: file) else { return SyncConfiguration() }
         // An unreadable file keeps the default rather than guessing a folder.
         return (try? JSONDecoder().decode(SyncConfiguration.self, from: data)) ?? SyncConfiguration()
+    }
+
+    // MARK: Folder-list sync
+
+    private struct FolderSyncState: Codable {
+        var joined: Bool
+    }
+
+    /// Whether this device has joined folder-list sync for the account: it has applied or
+    /// published a synced folder list at least once. Until then, its own folders are merged in
+    /// rather than replaced.
+    public func hasJoinedFolderSync(_ account: CloudAccount) -> Bool {
+        let file = accountDirectory(account).appending(path: "folder-sync.json")
+        guard let data = try? Data(contentsOf: file) else { return false }
+        return (try? JSONDecoder().decode(FolderSyncState.self, from: data))?.joined ?? false
+    }
+
+    public func markJoinedFolderSync(_ account: CloudAccount) throws {
+        let file = accountDirectory(account).appending(path: "folder-sync.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(FolderSyncState(joined: true)).write(to: file, options: .atomic)
     }
 
     public func save(_ configuration: SyncConfiguration, for account: CloudAccount) throws {

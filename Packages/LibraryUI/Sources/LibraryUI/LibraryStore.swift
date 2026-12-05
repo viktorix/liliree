@@ -69,6 +69,9 @@ public final class LibraryStore {
     /// Called with the new list when the user adds or removes a folder, so it can be synced.
     /// Not called when the list comes from sync (`applySyncedFolders`).
     @ObservationIgnored public var onFoldersEdited: (@MainActor ([String]) -> Void)?
+    /// The sync folder in use, if any. Library folders can't overlap it, and the scan never
+    /// walks into it.
+    @ObservationIgnored public var syncFolder: @MainActor () -> String? = { nil }
 
     /// Folder listings run this many requests at once.
     private static let listingConcurrency = 6
@@ -87,13 +90,24 @@ public final class LibraryStore {
 
     // MARK: Folders
 
-    public func addFolder(_ path: String) async {
+    /// Adds a library folder. Returns `false` if it's already there or it overlaps the sync
+    /// folder (see `canAddFolder`).
+    @discardableResult
+    public func addFolder(_ path: String) async -> Bool {
         let path = Self.normalize(path)
-        guard !folders.contains(path) else { return }
+        guard !folders.contains(path), canAddFolder(path) == nil else { return false }
         folders = Self.sorted(folders + [path])
         save()
         onFoldersEdited?(folders)
         await refresh()
+        return true
+    }
+
+    /// Why a folder can't be a library folder, or `nil` if it can: it can't be, contain or be
+    /// inside the sync folder.
+    public func canAddFolder(_ path: String) -> FolderOverlapError? {
+        guard let syncFolder = syncFolder(), FolderOverlap.overlaps(path, syncFolder) else { return nil }
+        return .libraryFolderOverlapsSyncFolder(path)
     }
 
     public func removeFolder(_ path: String) {
@@ -184,6 +198,7 @@ public final class LibraryStore {
 
     private func listBooks(in folder: String) async throws -> [CloudItem] {
         let cloud = cloud
+        let syncFolder = syncFolder().map(Self.normalize)
         var books: [CloudItem] = []
         var pending = [folder]
         try await withThrowingTaskGroup(of: [CloudItem].self) { group in
@@ -197,8 +212,12 @@ public final class LibraryStore {
                 running -= 1
                 for item in items {
                     if item.isFolder {
-                        // Skip hidden folders (like the sync folder) and E2EE subfolders.
-                        if !item.name.hasPrefix("."), !item.isEndToEndEncrypted { pending.append(item.path) }
+                        // Skip hidden folders (like the default sync folder), the sync folder
+                        // wherever it is, and E2EE subfolders.
+                        if !item.name.hasPrefix("."), !item.isEndToEndEncrypted,
+                           syncFolder.map({ !FolderOverlap.isInside(item.path, $0) }) ?? true {
+                            pending.append(item.path)
+                        }
                     } else if item.bookFormat != nil {
                         books.append(item)
                     }

@@ -82,7 +82,7 @@ struct SyncSettingsSection: View {
         Task {
             defer { changingFolder = false }
             do {
-                try await sync.changeSyncFolder(to: folder)
+                try await sync.changeSyncFolder(to: folder, libraryFolders: library.folders)
             } catch {
                 folderMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
