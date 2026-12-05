@@ -1,10 +1,13 @@
 # How Liliree sync works
 
 This describes the merged SyncEngine implementation, including conditional writes,
-re-linking and local quarantine, as merged in [#39](https://github.com/viktorix/liliree/pull/39). The App still uses a mock sync service (a local stand-in for the real engine): the engine
-is implemented and tested, but cross-device sync is not connected to the reading
-screens yet. Lifecycle calls, prompts and Settings controls below describe the
-integration contract. See [integration details](../Packages/SyncEngine/README.md).
+re-linking and local quarantine, as merged in [#39](https://github.com/viktorix/liliree/pull/39).
+Since [#42](https://github.com/viktorix/liliree/pull/42), the App runs SyncEngine for reading
+positions and per-book metadata: the launch, open, page-turn and flush calls, the "Go there?"
+prompt and percent-only positions. Still to come: the library folder list, typography sync and
+the sync folder choice (PR 2), then re-linking (PR 3). QR setup and the Moon+ import screens
+come later. Where a section describes one of these, it is the integration contract, not a
+connected screen. See [integration details](../Packages/SyncEngine/README.md).
 
 ---
 
@@ -58,7 +61,19 @@ something was removed.
 
 ### Files on each device
 
-The App must give the engine a folder in Application Support, separate for each account, sync folder and device. The engine checks folder and device scope; the App must isolate accounts.
+The App gives the engine a folder in Application Support, separate for each account, sync folder and device. The engine checks folder and device scope; the App isolates accounts.
+
+| App path | Holds |
+|---|---|
+| `Application Support/Sync/<account hash>/<folder hash>/<device ID>/` | The engine's local store for a signed-in account (the table below) |
+| `Application Support/Sync/<account hash>/configuration.json` | This device's sync folder and typography toggle for the account |
+| `Application Support/Sync/local/<device ID>/` | The local-only store used while signed out |
+
+- `<account hash>` is the SHA-256 hex of the provider, server address and login name; `<folder hash>` is the SHA-256 hex of the sync folder path. No server address, login name or folder name appears in a path.
+- `Application Support/Sync/` is excluded from backup. The server holds the synced data, and the device ID in the path means a store restored onto another device is never used.
+- The App creates one engine per account, sync folder and device, off the main thread, and flushes the old engine before it switches.
+
+Inside each store:
 
 | Path | Holds |
 |---|---|
@@ -93,7 +108,7 @@ The App must give the engine a folder in Application Support, separate for each 
 | Reader settings | Only with "Sync typography" on | The toggle is per device and off by default |
 | Sync folder choice | No | Per device |
 | "Sync typography" toggle | No | Per device |
-| Device ID | No | The App must generate and persist its own ID once; copies of that ID do appear in synced progress, sessions and device files |
+| Device ID | No | A UUID the App generates once and keeps in the Keychain on this device only (readable after the first unlock, never synchronized), so it is never synced or restored to another device. Copies of the ID do appear in synced progress, sessions and device files |
 | Downloaded books | No | Books stay in your library folders; the app downloads them on open |
 | Account and app password | No | The app password is a synchronizable Keychain item, so iCloud Keychain carries it between your Apple devices. It never goes in the sync folder. |
 
@@ -156,9 +171,16 @@ flowchart TD
 - One fresh read of `progress/<bookKey>.json`, unless its local path is blocked after a failed quarantine move.
 - No position on this device: take the server's position, no prompt.
 - The server's position is from another device, newer, and further into the book: show "You're on page 212 on iPad. Go there?"
-- The engine returns a suggested position; the App must display the prompt. Accepting should save it with a fresh timestamp and this device's ID. That UI is not connected yet. A legacy position without a device ID can also prompt.
+- The engine returns a suggested position; the App shows the prompt at the bottom of the reader, with "page" when the position has a page number and "at 42%" otherwise. **Go There** moves to it, then saves it with a fresh timestamp and this device's ID. **Stay**, or turning the page, saves nothing extra. A legacy position without a device ID can also prompt.
 - Declining isn't remembered: the prompt can return next time if you didn't read further.
 - Offline: no prompt, and nothing changes.
+
+What the reader does around these calls:
+
+- It waits up to 3 seconds for the server, then opens from this device's position. A late "Go there?" can still appear when the server answers.
+- While sync is still starting (for example, the app was launched before the iPhone's first unlock after a restart), reading the saved position waits at most another second. The book then opens at the start and moves to the saved position when it arrives, or offers it if you've already turned the page.
+- Percent-only positions (from an import) are found with Readium. If one can't be found, the book opens at the start.
+- Positions are saved only after the book settles and you move. Opening a book never saves its position again on its own, so opening and closing a book can't replace a newer position from another device.
 
 ### Flush
 
@@ -176,7 +198,7 @@ flowchart TD
 ```
 
 - Called on pause, going to the background, and close.
-- Calls share one flush while its two-second wait and upload are running. Repeated calls do not restart the wait. One flush can upload several files and pick up saves made during uploads. The App should run it inside a background task, so iOS doesn't suspend the app mid-upload.
+- Calls share one flush while its two-second wait and upload are running. Repeated calls do not restart the wait. One flush can upload several files and pick up saves made during uploads. The App runs it inside a background task, so iOS doesn't suspend the app mid-upload. The task ends when the flush returns or when iOS's time runs out.
 - Uploads progress first, then shared state (heartbeat, library, settings, collections, markers, metadata, stats, links).
 - Offline: returns quietly and keeps everything queued for the next flush.
 - Other errors: the failed item stays queued, other items still upload, and the error is reported.
@@ -240,10 +262,18 @@ resume suggestions.
 
 ## 6. Offline
 
-- You can read downloaded books offline. The engine saves positions, markers, metadata edits, sessions, collections, settings and explicit re-links without network access. Their screens still need the App integration described above. A book you have not downloaded needs a connection.
+- You can read downloaded books offline. The engine saves positions, markers, metadata edits, sessions, collections, settings and explicit re-links without network access. The reader saves positions and per-book reading mode this way; the other screens still need the App integration described above. A book you have not downloaded needs a connection.
 - Changes are queued on the device. The queue lives in the same files as the data, so it survives the app being closed or killed.
 - Queued changes upload on the next flush with a connection.
 - Launch and book-open checks skip quietly when offline.
+
+### Signed out
+
+- Books on This Device can be read while signed out. Their saves go to a local-only store (`Sync/local/<device ID>/`) whose storage is always offline: everything stays on this device, and nothing is uploaded.
+- **Signing in** copies newer positions, markers and metadata from that store into the account, with their original timestamps, only if they're newer than what the account has. This device's reading sessions are appended; exact duplicates count once. The next flush uploads them. The local-only store is left as it is.
+- **Signing out** first uploads what's pending, then gives books on This Device the account's newer positions, markers and metadata, so they reopen where you were.
+- A small record per account remembers what was already copied, so a marker you removed on another device doesn't come back at the next sign-in.
+- Known gap: a marker *removed* while signed out isn't carried to the account, because `ProgressSyncService` can't tell a removal from "no marker". There is no stop-marker screen yet, so this can't happen today.
 
 ---
 
@@ -286,7 +316,7 @@ MoonImport is still a placeholder: it cannot read Moon+ files yet. Core defines 
 - Where your Liliree position is newer, the import is skipped unless you confirm that entry.
 - A confirmed import gets a timestamp later than both your local and last cached server positions (at least 1 second), so it beats those known positions. Apply makes no fresh server read; an unseen newer server position can still win at flush.
 - Imported positions carry the importing device's ID and the preview's source name, for example "Moon+ Reader", as the device name. Other devices then see "You're on page 212 on Moon+ Reader. Go there?"
-- If an import supplies only a percent, apply stores a locator with total progression and no resolved chapter. ReaderUI still needs to resolve it to the exact spot on open.
+- If an import supplies only a percent, apply stores a locator with total progression and no resolved chapter. ReaderUI resolves it to the exact spot on open with Readium; if it can't, the book opens at the start and the stored position isn't saved over until you turn a page.
 - Applied entries use the same durable progress queue and flush as reading positions. Other devices receive them through launch or book-open reads and the same resume rules.
 
 ---
@@ -303,7 +333,8 @@ MoonImport is still a placeholder: it cannot read Moon+ files yet. Core defines 
 | Overwrites a newer file with an older restore | A restore of `library.json` writes only if the file is still missing; collections use their timestamp. |
 | Discards an unreadable local cache file | It moves the original unchanged to `quarantine/`, then starts an empty, writable entry. Server data refills on a successful launch. Unsynced changes in the unreadable file may be unavailable. If the move fails, that original path stays blocked and launch retries; other books can still save. |
 | Deletes quarantined files | They're kept for inspection. |
-| Writes another device's stats or device file | Writes are restricted to this device's ID. Reusing the same ID for two installations breaks that separation; conflicts still re-read and merge stats or compare heartbeat time. |
+| Writes another device's stats or device file | Writes are restricted to this device's ID. Reusing the same ID for two installations breaks that separation; conflicts still re-read and merge stats or compare heartbeat time. The App keeps the ID in a this-device-only Keychain item, so a backup restored onto another device doesn't copy it. |
+| Saves a position under a stand-in device ID | Until the device ID can be read (before the first unlock after a restart), no engine runs and saves wait. They're stored with the real ID once it's readable. |
 | Changes or deletes an earlier key's files when relinking | Relinking only copies forward. |
 | Requires a guessed match to recover a changed book | Candidate ranking and conservative data checks let the App require confirmation whenever a match is uncertain. Automatic selection remains an App responsibility. |
 | Deletes marker tombstones | A device that was offline for a long time could otherwise bring back a marker you removed. The cost is at most one small file per book. |
@@ -351,6 +382,7 @@ and are read again next launch without advancing change tracking.
 | Providers returning no usable etag | Existing files can race and overwrite concurrent edits; paths are recorded locally | A fallback for provider integration; no frequency measured on live Nextcloud |
 | Relinking can't be undone | A wrong link keeps copying newer old-key state forward. Saving the right position corrects that value, but does not remove the link | Depends on App confirmation and user choice; frequency is not measured |
 | Quarantined files are never cleaned up | Archives consume disk space. After engine recreation, their history triggers refill tracking again, including extra stats/identity recovery reads | Requires an unreadable local file; frequency is not measured |
+| A stop-marker removal made while signed out isn't copied at sign-in | The account's marker can come back | None today: there is no stop-marker screen yet (phase 3). Needs a Core way to read a removal |
 | Changed modified-date tracking format in #36 | Files tracked by modified date are read once because the old ISO date fingerprint differs from the new numeric one. Unchanged etags still match | Once when migrating those caches; not every file or every update |
 
 ---
@@ -405,9 +437,10 @@ read. Stats reads, re-link emptiness checks and quarantine recovery are extra.
 ## Appendix: Rule → test name
 
 Names below refer to tests in [SyncEngineTests](../Packages/SyncEngine/Tests/SyncEngineTests)
-unless prefixed with `CoreTests` or `CloudClientTests`. “No direct test” identifies
-a gap; related tests do not substitute for it. The lifecycle and prompt rules are
-App integration requirements, rather than implemented screens.
+unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `ReaderUITests`.
+“No direct test” identifies a gap; related tests do not substitute for it. Re-linking,
+library, settings and sync folder rules are App integration requirements, not yet
+implemented screens.
 
 | Rule | Test name |
 |---|---|
@@ -422,8 +455,18 @@ App integration requirements, rather than implemented screens.
 | Book open makes a fresh progress read and prompts only for newer, further-ahead, other-device progress; declining is not persisted | `EngineTests.openRules` |
 | Missing local position restores on open without a prompt; absent remote file preserves local position | `EngineTests.openRestoresOrHandlesMissingFile` |
 | Legacy progress without a device ID can prompt | `EngineTests.openRules` |
-| Accepting a prompt saves with a new timestamp and local device attribution | No production App test; `CoreTests.Phase2MockTests.previewsSyncedSettingsLibraryAndRemoteResume` covers the mock contract |
-| App calls launch/open/page-turn/flush operations at the stated moments and provides background execution | No production lifecycle/background-task test |
+| Accepting a prompt saves with a new timestamp and local device attribution | `ReaderUITests.ReadingPositionTests.goThereSavesAFreshPositionAsThisDevice`; `ReaderUITests.ReadingPositionTests.staySavesNothing` |
+| Prompt text uses the page when known, otherwise the percent | `ReaderUITests.ReadingPositionTests.promptUsesPageWhenKnown`; `ReaderUITests.ReadingPositionTests.promptUsesPercentWithoutPage` |
+| Opening waits a bounded time for the server and can offer a late result; offline opens without a prompt | `ReaderUITests.ReadingPositionTests.slowServerDoesNotHoldTheBookAndOffersLater`; `ReaderUITests.ReadingPositionTests.offlineOpensFromLocalWithoutPrompt`; `ReaderUITests.ReadingPositionTests.openOffersFurtherPositionAndStartsFromLocal` |
+| Opening a book never saves its position again on its own; only a move saves | `ReaderUITests.ReadingPositionTests.openingPositionIsNotSavedUntilTheReaderMoves`; `ReaderUITests.ReadingPositionTests.reportsWhileTheBookSettlesAreNotSaved`; `ReaderUITests.ReadingPositionTests.lateReportOfTheOpeningPositionIsNotSaved`; `ReaderUITests.ReadingPositionTests.lateStartPositionIsNotSavedAgainWhenTheBookMovesToIt` |
+| A further position from another device is offered on open (two production engines) | `LibraryUITests.TwoDeviceTests.furtherAheadPositionFromAnotherDeviceIsOffered` |
+| App calls launch/open/page-turn/flush operations at the stated moments and provides background execution | `LibraryUITests.SyncControllerTests.backgroundFlushEndsItsTaskOnce`; `LibraryUITests.SyncControllerTests.offlineFlushIsQuiet`; `LibraryUITests.SyncControllerTests.newerSchemaOnServerAsksForAnUpdate`; no direct test that the scene-phase and close hooks call flush (checked in the simulator) |
+| Device ID persists, is never empty, and is never replaced by a stand-in | `LibraryUITests.DeviceIdentityTests.sameIDAcrossLaunches`; `LibraryUITests.DeviceIdentityTests.newStoreGetsNewID`; `LibraryUITests.DeviceIdentityTests.unsavableIDThrowsInsteadOfUsingATemporaryOne`; `LibraryUITests.SyncControllerTests.noSaveCarriesAPlaceholderID` |
+| Before the first unlock, saves wait and are stored with the real ID; opening doesn't hang; a real Keychain error is shown | `LibraryUITests.SyncControllerTests.saveMadeBeforeTheIDIsReadableIsPersistedOnceItIs`; `LibraryUITests.SyncControllerTests.readsWhileTheIDIsPendingFinishOnceItIsReadable`; `LibraryUITests.SyncControllerTests.realKeychainErrorShowsTheSettingsMessageAndRetries`; `ReaderUITests.ReadingPositionTests.pageTurnBeforeTheDeviceIsKnownIsSavedWithTheRealIDInOrder`; `ReaderUITests.ReadingPositionTests.openingWhileSyncIsStartingDoesNotHang` |
+| Local stores are separate per account, folder and device, use hashes, and are excluded from backup | `LibraryUITests.SyncDirectoryTests.storePathUsesHashesAndDeviceID`; `LibraryUITests.SyncDirectoryTests.storesDifferByAccountFolderAndDevice`; `LibraryUITests.SyncDirectoryTests.rootIsExcludedFromBackup` |
+| Signed-out saves persist and are copied into the account at sign-in with original timestamps, only if newer | `LibraryUITests.SignedOutCopyTests.signedOutSavesReachTheAccountAndUpload`; `LibraryUITests.SignedOutCopyTests.newerAccountPositionIsNotOverwritten`; `LibraryUITests.SyncControllerTests.signedOutSavesPersistAndMoveToTheAccountAtSignIn`; `LibraryUITests.SyncControllerTests.signedOutSaveForABookNoLongerInTheLibraryStillMovesToTheAccount` |
+| A marker removed in the account isn't brought back at the next sign-in; signing out gives local books the account's state | `LibraryUITests.SignedOutCopyTests.removedMarkerDoesNotComeBackAtTheNextSignIn`; `LibraryUITests.SignedOutCopyTests.signingOutSeedsBooksOnThisDeviceWithoutCopyingBack`. A marker removed while signed out isn't carried to the account: no direct test, known gap |
+| If the account's engine can't start, saves stay on this device and Settings says so | `LibraryUITests.SyncControllerTests.accountEngineFailureKeepsSavingAndSaysSo` |
 | Concurrent flushes await the same upload | `EngineTests.serverFailureRetainsQueueAndConcurrentFlushesCoalesce` |
 | Two-second window begins at the first flush; repeated calls do not reset it | No direct timing-boundary test; coalescing test above is related |
 | Flush processes progress before heartbeat, library, settings, collections, markers, metadata, stats and links | No direct upload-order test |
@@ -469,7 +512,7 @@ App integration requirements, rather than implemented screens.
 | Linked sessions combine without copying or writing foreign device stats | `RelinkingTests.relinkCopiesForwardPreservesOriginalAndSessionsReachBothDevices` |
 | Import preview/newer-local check is rechecked at apply; explicit confirmation allows overwrite | `EngineTests.approvedImportUsesCachedRemoteTimestampAndWins`; `CoreTests.Phase2MockTests.importRechecksLocalProgressAfterPreviewAndReportsFailures` (mock preview) |
 | Import stamps beyond local/cached server time with applying device ID and source name | `EngineTests.approvedImportUsesCachedRemoteTimestampAndWins`; `CoreTests.SyncModelTests.progressForApplyUsesSourceNameAndDeviceID` |
-| Percent-only import stores unresolved total progression | `CoreTests.Phase2MockTests.confirmedOverwriteWinsAndResolvesPercentOnlyOnOpen`; actual ReaderUI resolution has no integration test |
+| Percent-only import stores unresolved total progression; ReaderUI resolves it with Readium or opens at the start | `CoreTests.Phase2MockTests.confirmedOverwriteWinsAndResolvesPercentOnlyOnOpen`; `ReaderUITests.ReadingPositionTests.percentOnlyPositionResolvesWithReadium`; `ReaderUITests.ReadingPositionTests.unresolvablePercentOpensAtTheStart`; `ReaderUITests.ReadingPositionTests.fullLocatorsPassThrough` |
 | Imported progress queues through ordinary sync and can prompt on another device | `EngineTests.approvedImportUsesCachedRemoteTimestampAndWins` covers upload; `CoreTests.Phase2MockTests.importedProgressPromptsOnOtherDevice` covers mock recipient; no two-production-engine import test |
 | Local saves remain writable with future remote schema; uploads guard the header even if payload cannot decode | `EngineTests.futureSchemaReadsAllowsLocalAndRefusesQueuedWrites`; `EngineTests.futureSchemaGuardWorksEvenWithUnreadablePayload`; `SharedStateTests.futureSchemaSavesLocallyThenUploadsAfterRecovery` |
 | Library/settings compatible fields remain readable and future-schema writes are refused | `SharedStateTests.newerLibraryAndSettingsReadCompatibleFieldsAndRefuseUploads`; `SharedStateTests.newerSchemaRefusesSharedUploads` |
