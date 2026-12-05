@@ -103,10 +103,10 @@ public final class LibraryStore {
         return true
     }
 
-    /// Why a folder can't be a library folder, or `nil` if it can: it can't be, contain or be
-    /// inside the sync folder.
+    /// Why a folder can't be a library folder, or `nil` if it can: it can't be the sync folder
+    /// or inside it. Containing it is fine; the scan skips the sync folder.
     public func canAddFolder(_ path: String) -> FolderOverlapError? {
-        guard let syncFolder = syncFolder(), FolderOverlap.overlaps(path, syncFolder) else { return nil }
+        guard let syncFolder = syncFolder(), FolderOverlap.conflicts(libraryFolder: path, syncFolder: syncFolder) else { return nil }
         return .libraryFolderOverlapsSyncFolder(path)
     }
 

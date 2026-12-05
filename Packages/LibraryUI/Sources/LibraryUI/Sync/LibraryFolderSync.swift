@@ -14,22 +14,22 @@ import Foundation
 /// this device's pending changes against the server's, so `library()` is the answer. Removing
 /// a folder deletes this device's downloaded copies of its books; the server keeps the books.
 ///
-/// User edits are saved; applying a synced list is never saved back. A synced folder that
-/// overlaps this device's sync folder is skipped on this device.
+/// User edits are saved; applying a synced list is never saved back. A synced folder that is
+/// this device's sync folder or inside it is skipped on this device.
 @MainActor
 public enum LibraryFolderSync {
     public struct Outcome: Equatable, Sendable {
         /// This device has now applied or published a synced list.
         public var joined: Bool
-        /// Synced folders not used on this device because they overlap its sync folder.
+        /// Synced folders not used on this device because they're its sync folder or inside it.
         public var skipped: [String]
     }
 
     /// Applies the synced folder list after `pullOnLaunch`.
     ///
     /// - Parameters:
-    ///   - joined: Whether this device already joined folder-list sync for the account.
-    ///   - syncFolder: This device's sync folder. Synced folders overlapping it are skipped.
+    ///   - joined: Whether this device already joined folder-list sync for the account and sync folder.
+    ///   - syncFolder: This device's sync folder. Synced folders that are it or inside it are skipped.
     ///   - serverHasLibrary: Whether the sync folder has `library.json`; `nil` if unknown.
     public static func afterLaunch(
         library: LibraryStore,
@@ -58,7 +58,7 @@ public enum LibraryFolderSync {
         let incoming = Set(synced.folders.map(LibraryStore.normalize))
         // This device's own folders are never skipped: they were set up here.
         let skipped = incoming.filter { folder in
-            !local.contains(folder) && syncFolder.map { FolderOverlap.overlaps(folder, $0) } == true
+            !local.contains(folder) && syncFolder.map { FolderOverlap.conflicts(libraryFolder: folder, syncFolder: $0) } == true
         }.sorted()
 
         if joined {

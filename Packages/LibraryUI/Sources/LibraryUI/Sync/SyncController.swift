@@ -44,6 +44,9 @@ public final class SyncController {
     public private(set) var configuration: SyncConfiguration?
     /// Synced library folders not used on this device because they overlap its sync folder.
     public private(set) var skippedFolders: [String] = []
+    /// This device's library folders that are its sync folder or inside it, set up before that
+    /// was refused. Kept, but shown in Settings so the user can fix it.
+    public private(set) var conflictingFolders: [String] = []
     /// Counts launch pulls finished by an account's engine. Watch it to apply synced state
     /// (library folders, typography) after each one.
     public private(set) var accountPulls = 0
@@ -54,8 +57,11 @@ public final class SyncController {
         if let unavailableReason { lines.append(unavailableReason) }
         if needsUpdate { lines.append(String(localized: "Update Liliree to keep syncing.", bundle: .module)) }
         if let lastError { lines.append(lastError) }
+        for folder in conflictingFolders {
+            lines.append(String(localized: "The library folder \(folder) is your sync folder or inside it. Choose a different sync folder, or remove that library folder.", bundle: .module))
+        }
         for folder in skippedFolders {
-            lines.append(String(localized: "The library folder \(folder) isn't used on this device because it overlaps the sync folder.", bundle: .module))
+            lines.append(String(localized: "The library folder \(folder) isn't used on this device because it's the sync folder or inside it.", bundle: .module))
         }
         return lines
     }
@@ -177,6 +183,7 @@ public final class SyncController {
         accountEngine = nil
         configuration = nil
         skippedFolders = []
+        conflictingFolders = []
 
         if account == nil, let leaving {
             // Books on This Device stay readable while signed out: give them the account's newer state.
@@ -277,19 +284,23 @@ public final class SyncController {
     public func applyLibraryFolders(to library: LibraryStore) async {
         guard let accountEngine else { return }
         let account = accountEngine.account
-        let joined = directory.hasJoinedFolderSync(account)
+        let folder = accountEngine.configuration.folderPath
+        let joined = directory.hasJoinedFolderSync(account, folderPath: folder)
         let outcome = await LibraryFolderSync.afterLaunch(
             library: library, sync: accountEngine.engine, joined: joined,
             syncFolder: accountEngine.configuration.folderPath
         ) { await self.serverHasFile("library.json") }
         // Not saved: the next launch merges again, which only adds folders.
-        if outcome.joined, !joined { try? directory.markJoinedFolderSync(account) }
+        if outcome.joined, !joined { try? directory.markJoinedFolderSync(account, folderPath: folder) }
         skippedFolders = outcome.skipped
+        conflictingFolders = library.folders.filter { FolderOverlap.conflicts(libraryFolder: $0, syncFolder: folder) }
     }
 
     /// Saves folders the user edited, while signed in. Signed out there's no folder list to sync.
     public func saveEditedFolders(_ folders: [String]) async {
-        guard let engine = accountEngine?.engine else { return }
+        guard let accountEngine else { return }
+        let engine = accountEngine.engine
+        conflictingFolders = folders.filter { FolderOverlap.conflicts(libraryFolder: $0, syncFolder: accountEngine.configuration.folderPath) }
         await LibraryFolderSync.saveEdited(folders, to: engine)
     }
 
@@ -319,8 +330,7 @@ public final class SyncController {
     }
 
     /// Checks a folder for syncing: a valid path (not `/`), not end-to-end encrypted or inside
-    /// such a folder, and not the same as, inside or containing a library folder. Returns the
-    /// configuration to use.
+    /// such a folder, and not a library folder or containing one. Returns the configuration to use.
     public func validateSyncFolder(_ path: String, libraryFolders: [String]) async throws -> SyncConfiguration {
         guard let accountEngine else { throw CloudError.unauthorized }
         let candidate = try SyncConfiguration(folderPath: path, syncTypography: accountEngine.configuration.syncTypography)
@@ -344,9 +354,10 @@ public final class SyncController {
         try await result.value.get()
     }
 
-    /// Why a folder can't be the sync folder because of the library folders, or `nil`.
+    /// Why a folder can't be the sync folder because of the library folders, or `nil`: it can't
+    /// be a library folder or contain one. Inside a library folder is fine; the scan skips it.
     public static func syncFolderProblem(_ path: String, libraryFolders: [String]) -> FolderOverlapError? {
-        libraryFolders.contains { FolderOverlap.overlaps(path, $0) } ? .syncFolderOverlapsLibrary(path) : nil
+        libraryFolders.contains { FolderOverlap.conflicts(libraryFolder: $0, syncFolder: path) } ? .syncFolderOverlapsLibrary(path) : nil
     }
 
     private func switchFolder(to candidate: SyncConfiguration) async -> Result<Void, any Error> {

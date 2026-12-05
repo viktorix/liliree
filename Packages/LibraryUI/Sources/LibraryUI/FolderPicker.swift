@@ -173,8 +173,8 @@ private struct FolderList: View {
             guard let syncFolder = store.syncFolder(), FolderOverlap.isInside(path, syncFolder) else { return nil }
             return FolderOverlapError.libraryFolderOverlapsSyncFolder(path).errorDescription
         case .sync:
-            guard store.folders.contains(where: { FolderOverlap.isInside(path, $0) }) else { return nil }
-            return FolderOverlapError.syncFolderOverlapsLibrary(path).errorDescription
+            // A sync folder may be inside a library folder, so some folder in here can always be chosen.
+            return nil
         }
     }
 

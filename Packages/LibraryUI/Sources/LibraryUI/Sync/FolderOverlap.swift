@@ -1,17 +1,16 @@
 import Foundation
 
-/// Whether two storage folders are the same, or one is inside the other.
+/// Keeps the sync folder and library folders apart.
 ///
-/// The sync folder and library folders must stay apart. Otherwise the sync data
-/// (`progress/`, `stats/`, …) would sit among your books, be walked by the library scan, and
-/// travel with desktop clients that sync the book folder.
+/// A library folder can't **be** the sync folder or sit **inside** it: books would sit among
+/// the sync data (`progress/`, `stats/`, …), and desktop clients syncing that folder would carry
+/// both. A library folder that **contains** the sync folder is fine, including Home (`/`) with
+/// the default `/.liliree`: the library scan never walks into the sync folder.
 public enum FolderOverlap {
-    /// Compares by path component, so `/Books2` isn't inside `/Books`. `/` contains every folder.
-    public static func overlaps(_ a: String, _ b: String) -> Bool {
-        let first = components(a)
-        let second = components(b)
-        let shorter = min(first.count, second.count)
-        return Array(first.prefix(shorter)) == Array(second.prefix(shorter))
+    /// `true` if the library folder is the sync folder or inside it. Compared by path
+    /// component, so `/Sync2` isn't inside `/Sync`.
+    public static func conflicts(libraryFolder: String, syncFolder: String) -> Bool {
+        isInside(libraryFolder, syncFolder)
     }
 
     /// `true` if `path` is `folder` or inside it.
@@ -26,19 +25,19 @@ public enum FolderOverlap {
     }
 }
 
-/// A folder that overlaps the sync folder or a library folder.
+/// A library folder that is the sync folder or inside it, from either side.
 public enum FolderOverlapError: Error, Equatable, LocalizedError {
-    /// A sync folder that is, contains or is inside a library folder.
+    /// A sync folder that is a library folder or contains one.
     case syncFolderOverlapsLibrary(String)
-    /// A library folder that is, contains or is inside the sync folder.
+    /// A library folder that is the sync folder or is inside it.
     case libraryFolderOverlapsSyncFolder(String)
 
     public var errorDescription: String? {
         switch self {
         case .syncFolderOverlapsLibrary:
-            String(localized: "Choose a folder outside your library folders.", bundle: .module)
+            String(localized: "Choose a folder that isn't a library folder and doesn't contain one.", bundle: .module)
         case .libraryFolderOverlapsSyncFolder:
-            String(localized: "Choose a folder outside your sync folder.", bundle: .module)
+            String(localized: "Choose a folder that isn't your sync folder or inside it.", bundle: .module)
         }
     }
 }

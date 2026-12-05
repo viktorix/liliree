@@ -108,7 +108,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         #expect(tabletLibrary.folders == ["/Books", "/Comics"])
         #expect(FileManager.default.fileExists(atPath: downloaded.path))
         #expect(tabletLibrary.books.first { $0.fileName == "A Comic.epub" }?.isDownloaded == true)
-        #expect(SyncDirectory(root: root.appending(path: "tablet")).hasJoinedFolderSync(account))
+        #expect(SyncDirectory(root: root.appending(path: "tablet")).hasJoinedFolderSync(account, folderPath: "/.liliree"))
         await tablet.flush()
 
         // The union reaches the iPhone too.
@@ -155,34 +155,108 @@ private func progress(_ percent: Double) -> ReadingProgress {
         await cloud.setFailure(.offline)
 
         await phone.applyLibraryFolders(to: library)
-        #expect(!SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account))
+        #expect(!SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account, folderPath: "/.liliree"))
         #expect(library.folders == ["/Comics"])
         #expect(try await phone.service.library() == nil)
 
         // Online again: the server is known to have none, so this device publishes and joins.
         await cloud.setFailure(nil)
         await phone.applyLibraryFolders(to: library)
-        #expect(SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account))
+        #expect(SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account, folderPath: "/.liliree"))
         #expect(try await phone.service.library()?.folders == ["/Comics"])
     }
 
     @Test func joinedStateIsPerAccount() async throws {
         let directory = SyncDirectory(root: root)
         let other = CloudAccount(provider: .nextcloud, serverURL: account.serverURL, loginName: "someone")
-        #expect(!directory.hasJoinedFolderSync(account))
-        try directory.markJoinedFolderSync(account)
-        #expect(directory.hasJoinedFolderSync(account))
-        #expect(!directory.hasJoinedFolderSync(other))
+        #expect(!directory.hasJoinedFolderSync(account, folderPath: "/.liliree"))
+        try directory.markJoinedFolderSync(account, folderPath: "/.liliree")
+        #expect(directory.hasJoinedFolderSync(account, folderPath: "/.liliree"))
+        #expect(!directory.hasJoinedFolderSync(other, folderPath: "/.liliree"))
+        // And per sync folder: each has its own library.json.
+        #expect(!directory.hasJoinedFolderSync(account, folderPath: "/Shared"))
 
         // So a device joined on one account still merges on the next.
         let library = makeLibrary(cloud: MockCloudFileService(), root: root.appending(path: "library"))
         await library.addFolder("/Books")
         let sync = MockProgressSyncService(library: SyncedLibrary(folders: ["/Comics"], updatedAt: .now))
         let outcome = await LibraryFolderSync.afterLaunch(
-            library: library, sync: sync, joined: directory.hasJoinedFolderSync(other), syncFolder: "/.liliree") { true }
+            library: library, sync: sync, joined: directory.hasJoinedFolderSync(other, folderPath: "/.liliree"), syncFolder: "/.liliree") { true }
         #expect(outcome.joined)
         #expect(library.folders == ["/Books", "/Comics"])
         #expect(try await sync.library()?.folders == ["/Books", "/Comics"])
+    }
+
+    @Test func existingAccountFlagMigratesToTheCurrentFolder() throws {
+        let directory = SyncDirectory(root: root)
+        try directory.save(try SyncConfiguration(folderPath: "/Shared"), for: account)
+        // The flag an earlier build kept per account.
+        let legacy = root.appending(path: SyncDirectory.accountHash(account)).appending(path: "folder-sync.json")
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"joined":true}"#.utf8).write(to: legacy)
+
+        #expect(directory.hasJoinedFolderSync(account, folderPath: "/Shared"))
+        #expect(!directory.hasJoinedFolderSync(account, folderPath: "/.liliree"))
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
+        // Changing the folder later doesn't move the flag.
+        try directory.save(SyncConfiguration(), for: account)
+        #expect(directory.hasJoinedFolderSync(account, folderPath: "/Shared"))
+        #expect(!directory.hasJoinedFolderSync(account, folderPath: "/.liliree"))
+    }
+
+    @Test func changingTheSyncFolderMergesWithThatFoldersList() async throws {
+        let cloud = await makeCloud()
+        await cloud.addFolder("/Shared")
+        // The iPad syncs through /Shared with /Comics.
+        let tablet = makeController(cloud: cloud, root: root.appending(path: "tablet"), deviceID: tabletID)
+        await tablet.setAccount(account, books: [])
+        let tabletLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "tablet-library"))
+        await tabletLibrary.addFolder("/Comics")
+        try await tablet.changeSyncFolder(to: "/Shared", libraryFolders: tabletLibrary.folders)
+        await tablet.applyLibraryFolders(to: tabletLibrary)
+        await tablet.flush()
+
+        // The iPhone joined /.liliree with /Books, and has a book downloaded.
+        let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
+        await phone.setAccount(account, books: [])
+        let phoneLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "phone-library"))
+        await phoneLibrary.addFolder("/Books")
+        await phone.applyLibraryFolders(to: phoneLibrary)
+        let book = try #require(phoneLibrary.books.first { $0.fileName == "A Small Sample Book.epub" })
+        let downloaded = try #require(try await phoneLibrary.prepareForReading(book).localFileURL)
+
+        // Moving to /Shared is a first sync there: merge, don't replace.
+        try await phone.changeSyncFolder(to: "/Shared", libraryFolders: phoneLibrary.folders)
+        await phone.launchPull?.value
+        #expect(!SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account, folderPath: "/Shared"))
+        await phone.applyLibraryFolders(to: phoneLibrary)
+        #expect(phoneLibrary.folders == ["/Books", "/Comics"])
+        #expect(FileManager.default.fileExists(atPath: downloaded.path))
+        #expect(SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account, folderPath: "/Shared"))
+        await phone.flush()
+
+        try await tablet.service.pullOnLaunch()
+        await tablet.applyLibraryFolders(to: tabletLibrary)
+        #expect(tabletLibrary.folders == ["/Books", "/Comics"])
+    }
+
+    @Test func changingToAnEmptySyncFolderPublishesThisDevicesFolders() async throws {
+        let cloud = await makeCloud()
+        let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
+        await phone.setAccount(account, books: [])
+        let library = makeLibrary(cloud: cloud, root: root.appending(path: "library"))
+        await library.addFolder("/Books")
+        await phone.applyLibraryFolders(to: library)
+
+        try await phone.changeSyncFolder(to: "/Empty", libraryFolders: library.folders)
+        await phone.launchPull?.value
+        #expect(await phone.serverHasFile("library.json") == false)
+        await phone.applyLibraryFolders(to: library)
+        await phone.flush()
+        #expect(await phone.serverHasFile("library.json") == true)
+        #expect(try await phone.service.library()?.folders == ["/Books"])
+        let published = String(decoding: try await cloud.readFile(at: "/Empty/library.json"), as: UTF8.self)
+        #expect(published.contains("/Books"))
     }
 
     @Test func syncedListWinsAndIsNotSavedBack() async throws {
@@ -241,13 +315,13 @@ private func progress(_ percent: Double) -> ReadingProgress {
 
     // MARK: Overlap with the sync folder
 
-    @Test func syncedFolderOverlappingTheSyncFolderIsSkippedWithAStatusLine() async throws {
+    @Test func syncedFolderInsideTheSyncFolderIsSkippedWithAStatusLine() async throws {
         let cloud = await makeCloud()
-        // Another device, from before this rule, has the whole storage as a library folder.
+        // Another device, from before this rule, has a library folder inside the sync folder.
         let tablet = makeController(cloud: cloud, root: root.appending(path: "tablet"), deviceID: tabletID)
         await tablet.setAccount(account, books: [])
         let tabletLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "tablet-library"))
-        await tabletLibrary.addFolder("/")
+        await tabletLibrary.addFolder("/.liliree/Books")
         await tablet.applyLibraryFolders(to: tabletLibrary)
         await tablet.flush()
 
@@ -260,16 +334,57 @@ private func progress(_ percent: Double) -> ReadingProgress {
         phoneLibrary.onFoldersEdited = { _ in edits += 1 }
         await phone.applyLibraryFolders(to: phoneLibrary)
         #expect(phoneLibrary.folders == ["/Books"])
-        #expect(phone.skippedFolders == ["/"])
-        #expect(phone.statusLines == ["The library folder / isn't used on this device because it overlaps the sync folder."])
+        #expect(phone.skippedFolders == ["/.liliree/Books"])
+        #expect(phone.statusLines == ["The library folder /.liliree/Books isn't used on this device because it's the sync folder or inside it."])
         #expect(edits == 0)
         // The other device's folder stays in the synced list.
-        #expect(try await phone.service.library()?.folders == ["/", "/Books"])
+        #expect(try await phone.service.library()?.folders == ["/.liliree/Books", "/Books"])
 
         // After joining, the skipped folder still isn't applied or removed from the list.
         await phone.applyLibraryFolders(to: phoneLibrary)
         #expect(phoneLibrary.folders == ["/Books"])
-        #expect(try await phone.service.library()?.folders == ["/", "/Books"])
+        #expect(try await phone.service.library()?.folders == ["/.liliree/Books", "/Books"])
+    }
+
+    @Test func existingEqualOverlapShowsAStatusLine() async throws {
+        let cloud = await makeCloud()
+        let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
+        await phone.setAccount(account, books: [])
+        let library = makeLibrary(cloud: cloud, root: root.appending(path: "library"))
+        await library.addFolder("/Books")
+        // Set up before the rule: the sync folder became a library folder.
+        try await phone.changeSyncFolder(to: "/Books", libraryFolders: [])
+        await phone.launchPull?.value
+        await phone.applyLibraryFolders(to: library)
+        #expect(library.folders == ["/Books"])
+        #expect(phone.conflictingFolders == ["/Books"])
+        #expect(phone.statusLines == ["The library folder /Books is your sync folder or inside it. Choose a different sync folder, or remove that library folder."])
+        // Fixed by removing the library folder.
+        library.removeFolder("/Books")
+        await phone.saveEditedFolders(library.folders)
+        #expect(phone.statusLines.isEmpty)
+    }
+
+    @Test func homeCanBeALibraryFolderWithTheDefaultSyncFolder() async {
+        let library = makeLibrary(cloud: MockCloudFileService(), root: root)
+        library.syncFolder = { "/.liliree" }
+        #expect(library.canAddFolder("/") == nil)
+        #expect(await library.addFolder("/"))
+        #expect(library.folders == ["/"])
+    }
+
+    @Test func scanOfHomeSkipsTheSyncFolder() async throws {
+        let cloud = MockCloudFileService()
+        let epub = try Data(contentsOf: SampleBooks.epubURL)
+        await cloud.addFile("/Sync/progress/Stray.epub", data: epub)
+        await cloud.addFile("/.liliree/progress/Hidden.epub", data: epub)
+        let library = makeLibrary(cloud: cloud, root: root)
+        library.syncFolder = { "/Sync" }
+        #expect(await library.addFolder("/"))
+        let names = library.books.map(\.fileName)
+        #expect(names.contains("A Small Sample Book.epub"))
+        #expect(!names.contains("Stray.epub"))
+        #expect(!names.contains("Hidden.epub"))
     }
 
     @Test func libraryScanSkipsACustomSyncFolder() async throws {
@@ -286,35 +401,40 @@ private func progress(_ percent: Double) -> ReadingProgress {
         #expect(library.books.map(\.fileName) == ["Book.epub"])
     }
 
-    @Test func libraryFolderCantOverlapTheSyncFolder() async {
+    @Test func libraryFolderCantBeOrBeInsideTheSyncFolder() async {
         let cloud = MockCloudFileService()
         await cloud.addFolder("/Sync2")
         let library = makeLibrary(cloud: cloud, root: root)
         library.syncFolder = { "/Sync" }
         #expect(library.canAddFolder("/Sync") == .libraryFolderOverlapsSyncFolder("/Sync"))
         #expect(library.canAddFolder("/Sync/Books") != nil)
-        #expect(library.canAddFolder("/") != nil)
         #expect(await library.addFolder("/Sync/Books") == false)
         #expect(library.folders.isEmpty)
+        // Containing it is fine: the scan skips it.
+        #expect(library.canAddFolder("/") == nil)
         #expect(library.canAddFolder("/Sync2") == nil)
         #expect(await library.addFolder("/Sync2"))
         #expect(library.folders == ["/Sync2"])
-        #expect(FolderOverlapError.libraryFolderOverlapsSyncFolder("/Sync").errorDescription == "Choose a folder outside your sync folder.")
+        #expect(FolderOverlapError.libraryFolderOverlapsSyncFolder("/Sync").errorDescription == "Choose a folder that isn't your sync folder or inside it.")
     }
 }
 
 @Suite struct FolderOverlapTests {
-    @Test func equalInsideAndContainingOverlapBothWays() {
-        for (a, b) in [("/Books", "/Books"), ("/Books/Sync", "/Books"), ("/Media", "/Media/Books"), ("/", "/.liliree"), ("/Books/", "/Books")] {
-            #expect(FolderOverlap.overlaps(a, b))
-            #expect(FolderOverlap.overlaps(b, a))
-        }
+    @Test func sameFolderOrLibraryInsideSyncConflicts() {
+        #expect(FolderOverlap.conflicts(libraryFolder: "/Books", syncFolder: "/Books"))
+        #expect(FolderOverlap.conflicts(libraryFolder: "/Books/", syncFolder: "/Books"))
+        #expect(FolderOverlap.conflicts(libraryFolder: "/Sync/Books", syncFolder: "/Sync"))
     }
 
-    @Test func similarNamesDontOverlap() {
-        #expect(!FolderOverlap.overlaps("/Books2", "/Books"))
-        #expect(!FolderOverlap.overlaps("/Books", "/Books2"))
-        #expect(!FolderOverlap.overlaps("/A/Books", "/B/Books"))
+    @Test func libraryContainingSyncIsAllowed() {
+        #expect(!FolderOverlap.conflicts(libraryFolder: "/", syncFolder: "/.liliree"))
+        #expect(!FolderOverlap.conflicts(libraryFolder: "/Books", syncFolder: "/Books/Liliree"))
+    }
+
+    @Test func similarNamesDontConflict() {
+        #expect(!FolderOverlap.conflicts(libraryFolder: "/Books2", syncFolder: "/Books"))
+        #expect(!FolderOverlap.conflicts(libraryFolder: "/Books", syncFolder: "/Books2"))
+        #expect(!FolderOverlap.conflicts(libraryFolder: "/A/Books", syncFolder: "/B/Books"))
         #expect(FolderOverlap.isInside("/Books/A", "/Books"))
         #expect(!FolderOverlap.isInside("/Books", "/Books/A"))
     }
@@ -338,15 +458,32 @@ private func progress(_ percent: Double) -> ReadingProgress {
         #expect(try await controller.validateSyncFolder("/Sync/", libraryFolders: []).folderPath == "/Sync")
         // A folder that doesn't exist yet is fine: sync creates it.
         #expect(try await controller.validateSyncFolder("/Sync/Liliree", libraryFolders: []).folderPath == "/Sync/Liliree")
-        // Not the same as, inside or containing a library folder.
+        // Not a library folder, and not containing one.
         let overlap = FolderOverlapError.self
         await #expect(throws: overlap) { try await controller.validateSyncFolder("/Books", libraryFolders: ["/Books"]) }
-        await #expect(throws: overlap) { try await controller.validateSyncFolder("/Books/Sync", libraryFolders: ["/Books"]) }
         await #expect(throws: overlap) { try await controller.validateSyncFolder("/Media", libraryFolders: ["/Media/Books"]) }
-        await #expect(throws: overlap) { try await controller.changeSyncFolder(to: "/Books/Sync", libraryFolders: ["/Books"]) }
+        await #expect(throws: overlap) { try await controller.changeSyncFolder(to: "/Books", libraryFolders: ["/Books"]) }
         #expect(controller.configuration?.folderPath == "/.liliree")
         #expect(try await controller.validateSyncFolder("/Books2", libraryFolders: ["/Books"]).folderPath == "/Books2")
-        #expect(FolderOverlapError.syncFolderOverlapsLibrary("/Books").errorDescription == "Choose a folder outside your library folders.")
+        #expect(FolderOverlapError.syncFolderOverlapsLibrary("/Books").errorDescription == "Choose a folder that isn't a library folder and doesn't contain one.")
+    }
+
+    @Test func syncFolderInsideALibraryFolderIsAllowed() async throws {
+        let cloud = MockCloudFileService()
+        let controller = makeController(cloud: cloud, root: root)
+        await controller.setAccount(account, books: [])
+        let library = makeLibrary(cloud: cloud, root: root.appending(path: "library"))
+        library.syncFolder = { controller.configuration?.folderPath }
+        await library.addFolder("/Books")
+        #expect(SyncController.syncFolderProblem("/Books/Liliree", libraryFolders: library.folders) == nil)
+        try await controller.changeSyncFolder(to: "/Books/Liliree", libraryFolders: library.folders)
+        #expect(controller.configuration?.folderPath == "/Books/Liliree")
+        try await controller.service.save(progress(0.4))
+        await controller.flush()
+        // The sync data is in /Books/Liliree, and the scan of /Books doesn't see it.
+        #expect(try await cloud.readFile(at: "/Books/Liliree/progress/\(key.rawValue).json").isEmpty == false)
+        await library.refresh()
+        #expect(library.books.map(\.fileName) == ["A Small Sample Book.epub", "A Small Sample PDF.pdf"])
     }
 
     @Test func changingTheFolderFlushesAndStartsAFreshEngine() async throws {
