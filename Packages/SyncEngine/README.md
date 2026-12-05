@@ -1,5 +1,7 @@
 # SyncEngine
 
+How sync works for users and contributors: [docs/sync.md](../../docs/sync.md).
+
 ```swift
 let engine = try SyncEngine(
     storage: cloudFileService,

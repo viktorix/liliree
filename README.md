@@ -31,6 +31,8 @@ Liliree stores its data as small JSON files in a hidden `.liliree` folder on you
 
 Connect a new device to the same Nextcloud account and it picks up your full setup.
 
+Read [how sync works](docs/sync.md) for storage, conflict rules and recovery.
+
 ## Built with
 
 - Swift 6 and SwiftUI, iOS 18+
