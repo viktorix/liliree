@@ -84,6 +84,9 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Nextcloud app passwords are saved as synchronizable iCloud Keychain items. Existing device-only items still load and can be removed.
 - Sync JSON reads and writes are scoped to the device's configured sync folder. Encrypted folders and their descendants are refused.
 - Folder checks are cached per CloudClient session. A missing file keeps the cache. A failed folder check for a missing or encrypted folder, or a write into a missing folder, clears it.
+- Versioned JSON reads return the GET response's exact `ETag`, or nil. Conditional PUTs use NextcloudKit 7.7.0 `uploadAsync` with `NKRequestOptions(customHeader:)` for `If-Match` / `If-None-Match: *`; return the raw `ETag` (falling back to `OC-ETag`) without changing quotes.
+- HTTP 412 throws `preconditionFailed` and keeps folder checks cached. Missing parents invalidate checks; `.always` and `.ifAbsent` recreate and retry once, while `.ifMatch` fails without recreation.
+- Validation: MobileBuildMCP simulator build and all 35 CloudClient tests pass. Owner live Nextcloud checks pending: PUT response etag, stale `If-Match` → 412, existing-file `If-None-Match: *` → 412.
 - Cross-device setup and device verification are pending.
 
 ### SyncEngine
