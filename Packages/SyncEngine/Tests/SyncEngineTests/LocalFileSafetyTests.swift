@@ -20,16 +20,17 @@ struct LocalFileSafetyTests {
         try garbage.write(to: badURL)
         let restarted = try f.engine("a")
         #expect(try await restarted.progress(for: .init(rawValue: "good")) != nil)
-        #expect(await restarted.unreadableLocalFiles().contains("links/bad.json"))
+        let preserved = try #require(await restarted.unreadableLocalFiles().first { $0.hasPrefix("quarantine/links/bad.") })
         #expect(try await restarted.hasSyncedData(for: .init(rawValue: "bad")))
-        await #expect(throws: SyncEngineError.unreadableLocalFile("links/bad.json")) {
-            try await restarted.relink(.init(rawValue: "bad"), continuing: .init(rawValue: "book"))
-        }
+        #expect(!FileManager.default.fileExists(atPath: badURL.path))
+        #expect(try Data(contentsOf: f.directory.appendingPathComponent("a/" + preserved)) == garbage)
+        try await restarted.relink(.init(rawValue: "bad"), continuing: .init(rawValue: "book"))
+        #expect(try await restarted.progress(for: .init(rawValue: "bad")) != nil)
         try await restarted.save(position(key: "unrelated"))
         try await restarted.pullOnLaunch()
         try await restarted.pushPending()
-        #expect(try Data(contentsOf: badURL) == garbage)
-        #expect(await !f.storage.writes.contains("/.liliree/links/bad.json"))
+        #expect(try Data(contentsOf: f.directory.appendingPathComponent("a/" + preserved)) == garbage)
+        #expect(await f.storage.writes.contains("/.liliree/links/bad.json"))
         #expect(await f.storage.writes.contains(path("unrelated")))
     }
 
@@ -45,8 +46,8 @@ struct LocalFileSafetyTests {
         try await restarted.relink(.init(rawValue: "another"), continuing: .init(rawValue: "book"))
         #expect(try await restarted.progress(for: .init(rawValue: "another")) != nil)
         try await restarted.pushPending()
-        #expect(try Data(contentsOf: badURL) == original)
-        #expect(await restarted.unreadableLocalFiles().contains("links/bad.json"))
+        let preserved = try #require(await restarted.unreadableLocalFiles().first { $0.hasPrefix("quarantine/links/bad.") })
+        #expect(try Data(contentsOf: f.directory.appendingPathComponent("a/" + preserved)) == original)
         #expect(await !f.storage.writes.contains("/.liliree/links/bad.json"))
     }
 
@@ -91,17 +92,27 @@ struct LocalFileSafetyTests {
         let bytes = Data("corrupt cache".utf8)
         try bytes.write(to: url)
         let restarted = try f.engine("a")
-        // A remote value must not overwrite the unreadable local evidence.
+        let preserved = try #require(await restarted.unreadableLocalFiles().first { $0.hasPrefix("quarantine/\(kind)/book.") })
+        #expect(try await restarted.hasSyncedData(for: .init(rawValue: "book")))
+        // The original path is writable again; only the archived bytes remain unchanged.
         if kind == "markers" {
             let marker = StopMarker(bookKey: .init(rawValue: "book"), locator: .init(totalProgression: 0.3), createdAt: .now)
             await f.mock.addFile("/.liliree/markers/book.json", data: try SyncJSON.encode(SyncEnvelope(value: MarkerState(marker: marker))))
         }
+        switch kind {
+        case "markers":
+            try await restarted.save(StopMarker(bookKey: .init(rawValue: "book"), locator: .init(totalProgression: 0.8), createdAt: .now))
+        case "progress": try await restarted.save(position())
+        case "metadata": try await restarted.save(MetadataOverride(bookKey: .init(rawValue: "book"), title: "Fresh", updatedAt: .now))
+        case "stats": try await restarted.append(session("a"))
+        case "identities": try await restarted.register([.init(key: .init(rawValue: "book"), fileName: "Fresh.epub")])
+        default: break
+        }
         try await restarted.pullOnLaunch()
-        #expect(try await restarted.hasSyncedData(for: .init(rawValue: "book")))
-        #expect(await restarted.unreadableLocalFiles().contains("\(kind)/book.json"))
+        #expect(await restarted.unreadableLocalFiles().contains(preserved))
         try await restarted.save(position(key: "another"))
         try await restarted.pushPending()
-        #expect(try Data(contentsOf: url) == bytes)
+        #expect(try Data(contentsOf: f.directory.appendingPathComponent("a/" + preserved)) == bytes)
     }
 
     @Test func invalidRemoteLinkFileIsSkippedAndRereadNextLaunch() async throws {
@@ -143,10 +154,10 @@ struct LocalFileSafetyTests {
         let url = f.directory.appendingPathComponent("a/links/new.json")
         try Data("bad link".utf8).write(to: url)
         let a = try f.engine("a")
-        #expect(await a.unreadableLocalFiles().contains("links/new.json"))
-        _ = try linkFile(f, key: "new")
+        let preserved = try #require(await a.unreadableLocalFiles().first { $0.hasPrefix("quarantine/links/new.") })
+        await f.mock.addFile("/.liliree/links/new.json", data: try SyncJSON.encode(SyncEnvelope(value: BookLinks(previousKeys: [.init(rawValue: "book")]))))
         try await a.pullOnLaunch()
-        #expect(await !a.unreadableLocalFiles().contains("links/new.json"))
+        #expect(await a.unreadableLocalFiles().contains(preserved))
         #expect(try await a.progress(for: .init(rawValue: "new")) != nil)
     }
 }

@@ -50,7 +50,7 @@ enum LinkReconciliation {
             var copies: [Copy] = []
             do {
                 try SyncEngine.validateFileComponent(key)
-                guard !issues.blocks(linkPath), !issues.uncertain(key) else { throw SyncEngineError.unreadableLocalFile(linkPath) }
+                guard !issues.blocks(linkPath), !issues.blocksReconciliation(key) else { throw SyncEngineError.unreadableLocalFile(linkPath) }
                 let destination = BookKey(rawValue: key)
                 var progress = latestProgress(key, records: records)
                 var marker = shared.markers[key]?.value?.value
@@ -58,7 +58,7 @@ enum LinkReconciliation {
                 var copyProgress = false, copyMarker = false, copyMetadata = false
                 for previous in linkedKeys(key, shared: shared).sorted() where previous != key {
                     try SyncEngine.validateFileComponent(previous)
-                    guard !issues.uncertain(previous) else { throw SyncEngineError.unreadableLocalFile(linkPath) }
+                    guard !issues.blocksReconciliation(previous) else { throw SyncEngineError.unreadableLocalFile(linkPath) }
                     if let candidate = latestProgress(previous, records: records), candidate.isNewer(than: progress) {
                         progress = candidate; copyProgress = true
                     }

@@ -153,21 +153,42 @@ Unreadable files throw and preserve the cached sessions. No operation writes ano
 including stats and links, carries registered `identity` and guards newer schemas.
 
 
-Local data safety: one unreadable local per-book file never stops sync; that book
-is treated as uncertain, and the file is kept untouched. This covers progress,
-markers, metadata, stats, identities and links. `unreadableLocalFiles()` returns
-relative paths for diagnostics, including links/copies skipped by reconciliation.
-Automatic pulls and reconciliation do not overwrite quarantined files, and blocked
-links are not uploaded. Each launch retries unreadable local files and reconciles
-valid links independently; a repaired file or a transient copy-write failure can
-recover without restarting the engine. An explicit `relink` still throws if its own
-link intent cannot be saved. Invalid remote links are skipped individually without
-advancing their fingerprints, so the next launch reads them again.
+**Local data safety:** if a file in Liliree's local sync store can't be read, Liliree
+moves it to a `quarantine` folder unchanged, and keeps working: the book saves
+normally, and its synced data comes back from the server on the next launch. Only
+changes that were queued in the unreadable file and never uploaded can be missing,
+and the original bytes are kept for inspection. Liliree never deletes these files.
+
+Quarantine uses a single `FileManager.moveItem`, with no decoding, copying or
+re-encoding of the original bytes. Paths are
+`quarantine/<kind>/<key>.<UTC ISO 8601 timestamp>.json`; shared state uses
+`quarantine/root/shared.<UTC ISO 8601 timestamp>.json`. Timestamp collisions advance
+by one millisecond without replacing an archive. `unreadableLocalFiles()` lists
+these relative paths by scanning the quarantine folder, so diagnostics survive
+restarts. There is no automatic deletion or cleanup.
+
+The affected cache entry starts empty and writable, with its fingerprint cleared.
+Launch refills progress, markers, metadata and links normally; quarantined stats
+also get a stats-folder read and merge with new pending sessions. Identities can be
+recovered from server envelopes, or registered again by the App. An unreadable
+`shared.json` starts an empty shared cache and refills library, settings, collections
+and device files on launch. Account/folder scope validation remains enforced.
+`hasSyncedData` stays conservative until the relevant launch scan succeeds; offline
+or failed pulls do not clear that uncertainty. Quarantine history remains listed
+even after the book recovers.
+
+If moving a file fails, that original path alone stays blocked and uncertain, and
+launch retries the move. Other books keep saving. Reconciliation still isolates
+failures per link and retries on launch. An explicit `relink` still throws if its
+own link intent cannot be saved. Invalid remote links are skipped individually
+without advancing their fingerprints, so the next launch reads them again.
 
 Local storage under `localDirectory`:
 
 ```text
 scope.json                  Sync folder/device scope (App isolates accounts)
+quarantine/<kind>/<key>.<UTC timestamp>.json   Unreadable original, unchanged
+quarantine/root/shared.<UTC timestamp>.json   Unreadable shared state, unchanged
 shared.json                 Library, settings, collections, devices, fingerprints, pendingHeartbeat, unprotectedWrites
 identities/<bookKey>.json    Registered per-book identity
 links/<bookKey>.json         Previous keys, remote schema, pending queue revision

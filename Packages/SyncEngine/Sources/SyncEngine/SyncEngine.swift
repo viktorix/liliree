@@ -22,6 +22,7 @@ public actor SyncEngine: ProgressSyncService {
     var relinkInterruption: RelinkInterruption?
     var statsMayExist: Bool?
     var localIssues = LocalFileIssues()
+    var quarantineMoveFailures: Set<String>
     var invalidRemoteLinkKeys = Set<String>()
     var shared: SharedState
     private var flushTask: Task<Void, any Error>?
@@ -32,6 +33,14 @@ public actor SyncEngine: ProgressSyncService {
 
     public init(storage: any CloudFileService, configuration: SyncConfiguration,
                 device: DeviceIdentity, localDirectory: URL) throws {
+        try self.init(storage: storage, configuration: configuration, device: device,
+                      localDirectory: localDirectory, quarantineMoveFailures: [])
+    }
+
+    // Internal initializer supports deterministic disk-failure tests without changing the public API.
+    init(storage: any CloudFileService, configuration: SyncConfiguration,
+         device: DeviceIdentity, localDirectory: URL, quarantineMoveFailures: Set<String>) throws {
+        self.quarantineMoveFailures = quarantineMoveFailures
         self.storage = storage
         self.configuration = configuration
         self.device = device
@@ -47,11 +56,16 @@ public actor SyncEngine: ProgressSyncService {
             try SyncJSON.encode(scope).write(to: scopeURL, options: .atomic)
         }
         records = [:]
+        localIssues.quarantined = LocalQuarantine.existingPaths(in: localDirectory)
+        localIssues.needsRefill = Set(localIssues.quarantined.compactMap(LocalQuarantine.originalPath))
+        shared = SharedState()
         let sharedURL = localDirectory.appendingPathComponent("shared.json")
         if FileManager.default.fileExists(atPath: sharedURL.path) {
-            shared = try SyncJSON.decode(SharedState.self, from: Data(contentsOf: sharedURL))
-        } else {
-            shared = SharedState()
+            do { try LocalCacheFiles.load("shared.json", directory: localDirectory, records: &records, shared: &shared) }
+            catch {
+                LocalQuarantine.recover("shared.json", directory: localDirectory, folder: configuration.folderPath,
+                    failMoves: quarantineMoveFailures, records: &records, shared: &shared, issues: &localIssues)
+            }
         }
         // Eagerly load durable per-book records, including pending queue revisions.
         for kind in ["progress", "markers", "metadata", "stats", "identities", "links"] {
@@ -61,8 +75,14 @@ public actor SyncEngine: ProgressSyncService {
             where url.pathExtension == "json" {
                 let path = kind + "/" + url.lastPathComponent
                 do { try LocalCacheFiles.load(path, directory: localDirectory, records: &records, shared: &shared) }
-                catch { localIssues.unreadable.insert(path) }
+                catch {
+                    LocalQuarantine.recover(path, directory: localDirectory, folder: configuration.folderPath,
+                        failMoves: quarantineMoveFailures, records: &records, shared: &shared, issues: &localIssues)
+                }
             }
+        }
+        for path in localIssues.needsRefill {
+            LocalQuarantine.clearFingerprint(path, folder: configuration.folderPath, records: &records, shared: &shared)
         }
         try LinkReconciliation.reconcile(records: &records, shared: &shared, issues: &localIssues,
                                          directory: localDirectory, device: device)
@@ -169,15 +189,18 @@ public actor SyncEngine: ProgressSyncService {
         statsMayExist = nil
         var firstError: (any Error)?
         var offline = false
+        var sharedPullCompleted = false
         do { try await pullProgressOnLaunch() }
         catch CloudError.offline { offline = true }
         catch { firstError = error }
         if !offline {
-            do { try await pullSharedOnLaunch() }
+            do { try await pullSharedOnLaunch(); sharedPullCompleted = true }
             catch CloudError.offline { /* Reconcile cached links even when offline. */ }
             catch { if firstError == nil { firstError = error } }
         }
+        do { try await refillQuarantinedBookData() } catch { if firstError == nil { firstError = error } }
         do { try reconcileLinks() } catch { if firstError == nil { firstError = error } }
+        completeLocalRefills(sharedPullCompleted: sharedPullCompleted)
         if let firstError { throw firstError }
     }
 

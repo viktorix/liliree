@@ -141,7 +141,7 @@ extension SyncEngine {
         return result.sorted { $0.startedAt < $1.startedAt }
     }
 
-    private func sessionsForSingleKey(_ bookKey: BookKey) async throws -> [ReadingSession] {
+    func sessionsForSingleKey(_ bookKey: BookKey) async throws -> [ReadingSession] {
         let book = bookKey.rawValue
         try validateComponent(book)
         if localIssues.blocks("stats/\(book).json") { return cachedSessions(book) }
@@ -202,6 +202,7 @@ extension SyncEngine {
         }
         let bytes = try SyncJSON.encode(next)
         if bytes != (try SyncJSON.encode(shared)) {
+            try requireWritableLocalFile("shared.json")
             try bytes.write(to: localDirectory.appendingPathComponent("shared.json"), options: .atomic)
         }
         shared = next
