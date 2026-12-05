@@ -153,6 +153,17 @@ Unreadable files throw and preserve the cached sessions. No operation writes ano
 including stats and links, carries registered `identity` and guards newer schemas.
 
 
+Local data safety: one unreadable local per-book file never stops sync; that book
+is treated as uncertain, and the file is kept untouched. This covers progress,
+markers, metadata, stats, identities and links. `unreadableLocalFiles()` returns
+relative paths for diagnostics, including links/copies skipped by reconciliation.
+Automatic pulls and reconciliation do not overwrite quarantined files, and blocked
+links are not uploaded. Each launch retries unreadable local files and reconciles
+valid links independently; a repaired file or a transient copy-write failure can
+recover without restarting the engine. An explicit `relink` still throws if its own
+link intent cannot be saved. Invalid remote links are skipped individually without
+advancing their fingerprints, so the next launch reads them again.
+
 Local storage under `localDirectory`:
 
 ```text
@@ -210,6 +221,19 @@ no new saves unless a source value has become newer. `links/<newKey>.json` conta
 {"schemaVersion":1,"identity":null,"value":{"previousKeys":["previous-key"]}}
 ```
 
+**A link keeps working after the relink.** Relinking tells Liliree that the new
+file continues the old one. On every launch, Liliree copies the old key's position,
+stop marker and metadata to the new key **if they're newer** than what the new key
+has, with their original timestamps. Reading stats from both keys show up together.
+
+Usually the old file is gone (you replaced or edited the book), so nothing new
+arrives under the old key, and this never comes up. If you keep both files and read
+the old one on another device, the new book follows its position on the next
+launch. Nothing is ever deleted, and the old key's files stay as they were.
+
+Relinking can't be undone yet. If you relink the wrong book, its position may be
+copied over; read to the right spot and the newest position wins again.
+
 Links merge as a set union through conditional writes. Launch fingerprints `links/`
 like markers/metadata. `sessions(for:)` follows links transitively, reads every linked
 key's stats, deduplicates sessions and returns them with the requested key. Cycles
@@ -239,13 +263,14 @@ ID/EPUB match into a verified empty key; otherwise it offers confirmation.
 
 **What happens when a book's file changes?**
 
-Its content hash becomes a new book key. Liliree can recognize the earlier edition
-by Nextcloud file ID, EPUB identifier or file name. A unique file ID/EPUB match can
-continue automatically when the destination is known to be empty; otherwise the
-App offers the old file name and position for confirmation. Continuing carries
-newer positions, markers and metadata forward and links the reading history.
-The earlier edition's sync files stay untouched, and newer destination data wins.
-The link survives restarts and syncs to other devices.
+A changed file (a re-download with different contents, or a metadata edit in
+Calibre) gets a new key. Downloading identical bytes keeps the same key. Liliree
+looks for an earlier key with the same Nextcloud file ID, EPUB identifier or file
+name. It continues automatically only when there's exactly one strong match (file
+ID or EPUB identifier) and the new key has no synced data yet. Otherwise it asks
+you, showing the file name and position. After that, the old key's progress, marker
+and metadata follow to the new key, and stats from both are combined. Nothing is
+deleted.
 
 
 **Why are removed stop markers never deleted from the sync folder?**
