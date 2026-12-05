@@ -7,6 +7,7 @@ extension SyncEngine {
             guard let key = identity.key?.rawValue else { continue }
             try validateComponent(key)
             guard shared.identities?[key] != identity else { continue }
+            try requireWritableLocalFile("identities/\(key).json")
             try SyncJSON.encode(identity).write(to: localDirectory.appendingPathComponent("identities/\(key).json"), options: .atomic)
             if shared.identities == nil { shared.identities = [:] }
             shared.identities?[key] = identity
@@ -52,6 +53,7 @@ extension SyncEngine {
         try validateComponent(key)
         while true {
             let linked = linkedKeys(key)
+            if linked.contains(where: { localIssues.uncertain($0) || invalidRemoteLinkKeys.contains($0) }) { return true }
             if records[key]?.local != nil || records[key]?.remote != nil
                 || shared.markers[key]?.value != nil || shared.metadata[key]?.value != nil { return true }
             if linked.contains(where: { !cachedSessions($0).isEmpty || statsBooksWithFiles.contains($0) }) { return true }
@@ -77,6 +79,7 @@ extension SyncEngine {
         try validateComponent(previousKey.rawValue)
         guard newKey != previousKey else { return }
         let new = newKey.rawValue
+        try requireWritableLocalFile("links/\(new).json")
         var record = shared.links?[new] ?? .init()
         var previous = record.value?.value.previousKeys ?? []
         if !previous.contains(previousKey) {
@@ -95,7 +98,7 @@ extension SyncEngine {
     func setRelinkInterruption(_ interruption: RelinkInterruption?) { relinkInterruption = interruption }
 
     func reconcileLinks() throws {
-        try LinkReconciliation.reconcile(records: &records, shared: &shared, directory: localDirectory,
+        try LinkReconciliation.reconcile(records: &records, shared: &shared, issues: &localIssues, directory: localDirectory,
                                          device: device, interruptAfterProgress: relinkInterruption == .afterProgress)
     }
 
@@ -107,34 +110,43 @@ extension SyncEngine {
         let files: [CloudItem]
         do { files = try await storage.listFolder(at: remotePath("links")) }
         catch CloudError.notFound { knownBookFolders.insert("links"); return }
-        // Only mark complete after all decodes succeed.
         for file in files where !file.isFolder && file.name.hasSuffix(".json") {
             let key = String(file.name.dropLast(5))
-            try validateComponent(key)
-            guard file.path == remotePath("links/\(key).json") else { continue }
-            let fingerprint = FileFingerprint(file)
-            if fingerprint.isUsable, shared.fingerprints[file.path] == fingerprint { continue }
-            guard let bytes = try await readIfPresent(file.path) else { continue }
-            let remote = try SyncJSON.decode(SyncEnvelope<BookLinks>.self, from: bytes)
-            for previous in remote.value.previousKeys { try validateComponent(previous.rawValue) }
-            var next = shared
-            if next.links == nil { next.links = [:] }
-            var record = next.links?[key] ?? .init()
-            let union = Set(record.value?.value.previousKeys ?? []).union(remote.value.previousKeys)
-            var merged = remote
-            merged.value.previousKeys = union.sorted { $0.rawValue < $1.rawValue }
-            record.value = merged
-            record.remoteSchemaVersion = remote.schemaVersion
-            next.links?[key] = record
-            next.fingerprints[file.path] = fingerprint
-            try persistShared(next, bookFile: "links/" + key)
+            do {
+                try validateComponent(key)
+                guard file.path == remotePath("links/\(key).json"),
+                      !localIssues.blocksLink(key) else { continue }
+                let fingerprint = FileFingerprint(file)
+                if !invalidRemoteLinkKeys.contains(key), fingerprint.isUsable,
+                   shared.fingerprints[file.path] == fingerprint { continue }
+                guard let bytes = try await readIfPresent(file.path) else { continue }
+                let remote = try SyncJSON.decode(SyncEnvelope<BookLinks>.self, from: bytes)
+                for previous in remote.value.previousKeys { try validateComponent(previous.rawValue) }
+                var next = shared
+                if next.links == nil { next.links = [:] }
+                var record = next.links?[key] ?? .init()
+                let union = Set(record.value?.value.previousKeys ?? []).union(remote.value.previousKeys)
+                var merged = remote
+                merged.value.previousKeys = union.sorted { $0.rawValue < $1.rawValue }
+                record.value = merged
+                record.remoteSchemaVersion = remote.schemaVersion
+                next.links?[key] = record
+                next.fingerprints[file.path] = fingerprint
+                try persistShared(next, bookFile: "links/" + key)
+                invalidRemoteLinkKeys.remove(key)
+            } catch {
+                invalidRemoteLinkKeys.insert(key)
+                // Preserve the cached link and bytes; force another read on the next launch.
+                shared.fingerprints[file.path] = nil
+            }
         }
         knownBookFolders.insert("links")
     }
 
     func pushLinks(_ key: String) async throws {
         try await retryConflicts {
-            guard let record = self.shared.links?[key], let value = record.value, let revision = record.pending else { return }
+            guard !self.localIssues.blocksLink(key), !self.invalidRemoteLinkKeys.contains(key),
+                  let record = self.shared.links?[key], let value = record.value, let revision = record.pending else { return }
             let path = self.remotePath("links/\(key).json")
             let version = try await self.readVersionIfPresent(path)
             _ = try value.encodedForWrite(replacing: version?.data, using: SyncJSON.encoder())

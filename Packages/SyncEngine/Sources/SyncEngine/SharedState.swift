@@ -144,6 +144,7 @@ extension SyncEngine {
     private func sessionsForSingleKey(_ bookKey: BookKey) async throws -> [ReadingSession] {
         let book = bookKey.rawValue
         try validateComponent(book)
+        if localIssues.blocks("stats/\(book).json") { return cachedSessions(book) }
         do {
             let files: [CloudItem]
             do { files = try await storage.listFolder(at: remotePath("stats/\(book)")) }
@@ -185,6 +186,7 @@ extension SyncEngine {
 
     func persistShared(_ next: SharedState, bookFile: String? = nil) throws {
         if let bookFile {
+            try requireWritableLocalFile(bookFile + ".json")
             let parts = bookFile.split(separator: "/")
             let kind = String(parts[0]), key = String(parts[1])
             try validateComponent(key)
@@ -356,7 +358,8 @@ extension SyncEngine {
             do {
                 let key = String(file.name.dropLast(5))
                 try validateComponent(key)
-                guard file.path == remotePath("\(kind)/\(key).json") else { continue }
+                guard file.path == remotePath("\(kind)/\(key).json"),
+                      !localIssues.blocks("\(kind)/\(key).json") else { continue }
                 let fingerprint = FileFingerprint(file)
                 if fingerprint.isUsable, shared.fingerprints[file.path] == fingerprint { continue }
                 guard let bytes = try await readIfPresent(file.path) else { continue }
@@ -401,10 +404,10 @@ extension SyncEngine {
             if snapshot.library.pending != nil { operations.append(.library) }
             if snapshot.settings.pending != nil { operations.append(.settings) }
             if snapshot.collections.pending != nil { operations.append(.collections) }
-            operations += snapshot.markers.filter { $0.value.pending != nil }.keys.sorted().map { .marker($0) }
-            operations += snapshot.metadata.filter { $0.value.pending != nil }.keys.sorted().map { .metadata($0) }
-            operations += snapshot.stats.filter { $0.value.pending != nil }.keys.sorted().map { .stats($0) }
-            operations += (snapshot.links ?? [:]).filter { $0.value.pending != nil }.keys.sorted().map { .links($0) }
+            operations += snapshot.markers.filter { $0.value.pending != nil && !localIssues.blocks("markers/\($0.key).json") }.keys.sorted().map { .marker($0) }
+            operations += snapshot.metadata.filter { $0.value.pending != nil && !localIssues.blocks("metadata/\($0.key).json") }.keys.sorted().map { .metadata($0) }
+            operations += snapshot.stats.filter { $0.value.pending != nil && !localIssues.blocks("stats/\($0.key.split(separator: "/")[0]).json") }.keys.sorted().map { .stats($0) }
+            operations += (snapshot.links ?? [:]).filter { $0.value.pending != nil && !localIssues.blocksLink($0.key) && !invalidRemoteLinkKeys.contains($0.key) }.keys.sorted().map { .links($0) }
             guard !operations.isEmpty else { break }
             for operation in operations {
                 do {

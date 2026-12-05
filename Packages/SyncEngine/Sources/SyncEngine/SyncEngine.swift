@@ -21,6 +21,8 @@ public actor SyncEngine: ProgressSyncService {
     var statsBooksWithFiles = Set<String>()
     var relinkInterruption: RelinkInterruption?
     var statsMayExist: Bool?
+    var localIssues = LocalFileIssues()
+    var invalidRemoteLinkKeys = Set<String>()
     var shared: SharedState
     private var flushTask: Task<Void, any Error>?
 
@@ -44,15 +46,7 @@ public actor SyncEngine: ProgressSyncService {
         } else {
             try SyncJSON.encode(scope).write(to: scopeURL, options: .atomic)
         }
-        let directory = localDirectory.appendingPathComponent("progress", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var loaded: [String: ProgressRecord] = [:]
-        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        where url.pathExtension == "json" {
-            loaded[url.deletingPathExtension().lastPathComponent] = try SyncJSON.decode(
-                ProgressRecord.self, from: Data(contentsOf: url))
-        }
-        records = loaded
+        records = [:]
         let sharedURL = localDirectory.appendingPathComponent("shared.json")
         if FileManager.default.fileExists(atPath: sharedURL.path) {
             shared = try SyncJSON.decode(SharedState.self, from: Data(contentsOf: sharedURL))
@@ -60,31 +54,18 @@ public actor SyncEngine: ProgressSyncService {
             shared = SharedState()
         }
         // Eagerly load durable per-book records, including pending queue revisions.
-        for kind in ["markers", "metadata", "stats", "identities", "links"] {
+        for kind in ["progress", "markers", "metadata", "stats", "identities", "links"] {
             let directory = localDirectory.appendingPathComponent(kind, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             where url.pathExtension == "json" {
-                let key = url.deletingPathExtension().lastPathComponent
-                let bytes = try Data(contentsOf: url)
-                switch kind {
-                case "identities":
-                    if shared.identities == nil { shared.identities = [:] }
-                    shared.identities?[key] = try SyncJSON.decode(BookIdentity.self, from: bytes)
-                case "links":
-                    if shared.links == nil { shared.links = [:] }
-                    shared.links?[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<BookLinks>>.self, from: bytes)
-                case "markers":
-                    shared.markers[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<MarkerState>>.self, from: bytes)
-                case "metadata":
-                    shared.metadata[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<MetadataOverride>>.self, from: bytes)
-                default:
-                    let records = try SyncJSON.decode([String: QueuedValue<SyncEnvelope<[ReadingSession]>>].self, from: bytes)
-                    shared.stats.merge(records) { _, new in new }
-                }
+                let path = kind + "/" + url.lastPathComponent
+                do { try LocalCacheFiles.load(path, directory: localDirectory, records: &records, shared: &shared) }
+                catch { localIssues.unreadable.insert(path) }
             }
         }
-        try LinkReconciliation.reconcile(records: &records, shared: &shared, directory: localDirectory, device: device)
+        try LinkReconciliation.reconcile(records: &records, shared: &shared, issues: &localIssues,
+                                         directory: localDirectory, device: device)
     }
 
     public func progress(for bookKey: BookKey) throws -> ReadingProgress? {
@@ -135,7 +116,7 @@ public actor SyncEngine: ProgressSyncService {
         var firstError: (any Error)?
         // Re-snapshot after each pass, including saves made during an upload.
         while true {
-            let pending = records.filter { $0.value.pending != nil }
+            let pending = records.filter { $0.value.pending != nil && !localIssues.blocks("progress/\($0.key).json") }
             guard !pending.isEmpty else { break }
             for (key, record) in pending.sorted(by: { $0.key < $1.key }) {
                 do { try await pushProgress(key, snapshot: record) }
@@ -181,6 +162,7 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     public func pullOnLaunch() async throws {
+        reloadUnreadableLocalFiles()
         knownBookFolders = []
         knownStatsBooks = []
         statsBooksWithFiles = []
@@ -222,7 +204,8 @@ public actor SyncEngine: ProgressSyncService {
             let key = String(item.name.dropLast(5))
             do {
                 try validateComponent(key)
-                guard item.path == remotePath("progress/\(key).json") else { continue }
+                guard item.path == remotePath("progress/\(key).json"),
+                      !localIssues.blocks("progress/\(key).json") else { continue }
                 let fingerprint = FileFingerprint(item)
                 if fingerprint.isUsable, records[key]?.fingerprint == fingerprint { continue }
                 guard let bytes = try await readIfPresent(item.path) else { continue }
@@ -246,6 +229,7 @@ public actor SyncEngine: ProgressSyncService {
     public func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? {
         let key = bookKey.rawValue
         try validateComponent(key)
+        if localIssues.blocks("progress/\(key).json") { return nil }
         let bytes: Data?
         do { bytes = try await readIfPresent(remotePath("progress/\(key).json")) }
         catch CloudError.offline { return nil }
@@ -272,6 +256,7 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     func persist(_ record: ProgressRecord, for key: String) throws {
+        try requireWritableLocalFile("progress/\(key).json")
         let url = localDirectory.appendingPathComponent("progress/\(key).json")
         try SyncJSON.encode(record).write(to: url, options: .atomic)
         records[key] = record
@@ -291,6 +276,7 @@ public actor SyncEngine: ProgressSyncService {
 }
 
 public enum SyncEngineError: Error, Equatable, Sendable {
+    case unreadableLocalFile(String)
     case localDirectoryScopeMismatch
     case invalidFileComponent(String)
     case mismatchedBookKey
