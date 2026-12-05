@@ -30,7 +30,7 @@ integration contract. See [integration details](../Packages/SyncEngine/README.md
 
 ### Files on the server
 
-A book key is a SHA-256 hash, a fingerprint computed from the book's bytes. A locator describes a reading position inside that book. A locator describes a reading position inside that book. A
+A book key is a SHA-256 hash, a fingerprint computed from the book's bytes. A locator describes a reading position inside that book. A
 device ID identifies the installation that wrote a position or session. A heartbeat
 is a device's occasional update to its name and last-seen time.
 
@@ -224,9 +224,6 @@ Settings sync requires the App to honor the typography toggle: the engine itself
 caches settings and accepts explicit saves regardless of that toggle.
 
 ### Examples
-
-These examples assume the App calls the engine operations and displays its returned
-resume suggestions.
 
 These examples assume the App calls the engine operations and displays its returned
 resume suggestions.
