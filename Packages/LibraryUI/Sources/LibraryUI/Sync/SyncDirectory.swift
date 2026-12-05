@@ -1,0 +1,107 @@
+import Core
+import CryptoKit
+import Foundation
+
+/// Where SyncEngine keeps its local stores on this device.
+///
+/// ```
+/// <root>/local/<deviceID>/                              Signed out: saves stay on this device
+/// <root>/local/<deviceID>.saved-keys.json               Books saved to while signed out
+/// <root>/<account>/configuration.json                   This device's sync folder and typography toggle
+/// <root>/<account>/<folder>/<deviceID>/                 The account's engine store
+/// <root>/<account>/<folder>/<deviceID>.copied-from-local.json   What was copied in from the signed-out store
+/// ```
+///
+/// `<account>` and `<folder>` are SHA-256 hex hashes, so no server address, login name or
+/// folder name appears in a path. The device ID in the path means a store restored from a
+/// backup onto another device is never used: that device has a different ID.
+///
+/// The root is excluded from backup. The server holds the synced data, and a restored store
+/// would carry another installation's queue.
+public struct SyncDirectory: Sendable {
+    public let root: URL
+
+    public init(root: URL) {
+        self.root = root
+    }
+
+    /// `Application Support/Sync`.
+    public static var `default`: SyncDirectory {
+        SyncDirectory(root: URL.applicationSupportDirectory.appending(path: "Sync", directoryHint: .isDirectory))
+    }
+
+    /// The signed-out store.
+    public func localOnlyStore(device: DeviceIdentity) -> URL {
+        root.appending(path: "local", directoryHint: .isDirectory)
+            .appending(path: Self.safeComponent(device.id), directoryHint: .isDirectory)
+    }
+
+    /// Books saved to while signed out, so signing in copies them even if they left the library.
+    func signedOutKeyLog(device: DeviceIdentity) -> URL {
+        root.appending(path: "local", directoryHint: .isDirectory)
+            .appending(path: Self.safeComponent(device.id) + ".saved-keys.json")
+    }
+
+    /// The store for an account, sync folder and device.
+    public func store(account: CloudAccount, folderPath: String, device: DeviceIdentity) -> URL {
+        folderDirectory(account: account, folderPath: folderPath)
+            .appending(path: Self.safeComponent(device.id), directoryHint: .isDirectory)
+    }
+
+    func copyRecord(account: CloudAccount, folderPath: String, device: DeviceIdentity) -> URL {
+        folderDirectory(account: account, folderPath: folderPath)
+            .appending(path: Self.safeComponent(device.id) + ".copied-from-local.json")
+    }
+
+    func configurationFile(account: CloudAccount) -> URL {
+        accountDirectory(account).appending(path: "configuration.json")
+    }
+
+    private func accountDirectory(_ account: CloudAccount) -> URL {
+        root.appending(path: Self.accountHash(account), directoryHint: .isDirectory)
+    }
+
+    private func folderDirectory(account: CloudAccount, folderPath: String) -> URL {
+        accountDirectory(account).appending(path: Self.hash(folderPath), directoryHint: .isDirectory)
+    }
+
+    /// Creates the root and excludes it from backup. Call before creating an engine.
+    public func prepare() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        var root = root
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try root.setResourceValues(values)
+    }
+
+    /// The account's hash: its provider, server address and login name.
+    static func accountHash(_ account: CloudAccount) -> String {
+        hash([account.provider.rawValue, account.serverURL.absoluteString, account.loginName].joined(separator: "\n"))
+    }
+
+    static func hash(_ string: String) -> String {
+        SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Device IDs are UUIDs we generate. Anything else is hashed rather than trusted in a path.
+    static func safeComponent(_ id: String) -> String {
+        UUID(uuidString: id) != nil ? id : hash(id)
+    }
+
+    // MARK: Configuration
+
+    /// This device's sync configuration for the account. The default (`/.liliree`, typography
+    /// sync off) until the user changes it.
+    public func configuration(for account: CloudAccount) -> SyncConfiguration {
+        let file = configurationFile(account: account)
+        guard let data = try? Data(contentsOf: file) else { return SyncConfiguration() }
+        // An unreadable file keeps the default rather than guessing a folder.
+        return (try? JSONDecoder().decode(SyncConfiguration.self, from: data)) ?? SyncConfiguration()
+    }
+
+    public func save(_ configuration: SyncConfiguration, for account: CloudAccount) throws {
+        let file = configurationFile(account: account)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(configuration).write(to: file, options: .atomic)
+    }
+}

@@ -12,6 +12,8 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../Core"),
+        // Tests only: signed-out copy-forward and two devices run against the real engine.
+        .package(path: "../SyncEngine"),
     ],
     targets: [
         .target(
@@ -25,7 +27,11 @@ let package = Package(
         ),
         .testTarget(
             name: "LibraryUITests",
-            dependencies: ["LibraryUI", .product(name: "CoreMocks", package: "Core")]
+            dependencies: [
+                "LibraryUI",
+                .product(name: "CoreMocks", package: "Core"),
+                .product(name: "SyncEngine", package: "SyncEngine"),
+            ]
         ),
     ]
 )

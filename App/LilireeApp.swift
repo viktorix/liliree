@@ -4,16 +4,17 @@ import CoreMocks
 import LibraryUI
 import ReaderUI
 import SwiftUI
+import SyncEngine
+import UIKit
 
 @main
 struct LilireeApp: App {
     @State private var accounts: AccountStore
     @State private var library: LibraryStore
     @State private var readerSettings = ReaderSettings()
+    @State private var sync: SyncController
     private let backend: Backend
     private let login: any CloudLoginService
-    /// SyncEngine isn't built yet: progress is saved on this device only, as before.
-    private let sync: any ProgressSyncService = MockProgressSyncService()
 
     init() {
         #if DEBUG
@@ -31,6 +32,7 @@ struct LilireeApp: App {
         }
         _accounts = State(initialValue: accounts)
         _library = State(initialValue: library)
+        _sync = State(initialValue: Self.makeSync(backend: backend))
     }
 
     var body: some Scene {
@@ -40,10 +42,34 @@ struct LilireeApp: App {
                 readerSettings: readerSettings, sync: sync, mockCloud: backend.mockCloud
             )
                 .onChange(of: accounts.account) { _, account in
-                    // Signed in or out: the library talks to the new account (or none).
-                    library = Self.makeLibrary(cloud: backend.cloud(for: account))
+                    // Signed in or out: the library and sync talk to the new account (or none).
+                    let newLibrary = Self.makeLibrary(cloud: backend.cloud(for: account))
+                    library = newLibrary
+                    Task { await sync.setAccount(account, books: newLibrary.books) }
                 }
         }
+    }
+
+    /// SyncEngine for the signed-in account, or a signed-out engine that keeps saves on this device.
+    private static func makeSync(backend: Backend) -> SyncController {
+        var directory = SyncDirectory.default
+        #if DEBUG
+        if backend.mockCloud != nil {
+            // Mock runs keep their sync stores apart from a real account's.
+            directory = SyncDirectory(root: URL.temporaryDirectory.appending(path: "LilireeMockSync", directoryHint: .isDirectory))
+        }
+        #endif
+        // The device ID is read later, once the Keychain can be read: iOS can launch the app
+        // before the iPhone's first unlock after a restart.
+        return SyncController(
+            deviceStore: KeychainDeviceIDStore(),
+            deviceName: UIDevice.current.name,
+            directory: directory,
+            makeEngine: { storage, configuration, device, localDirectory in
+                try SyncEngine(storage: storage, configuration: configuration, device: device, localDirectory: localDirectory)
+            },
+            storage: { account, configuration in try backend.syncStorage(for: account, configuration: configuration) }
+        )
     }
 
     private static func makeLibrary(cloud: any CloudFileService) -> LibraryStore {
@@ -56,7 +82,7 @@ struct LilireeApp: App {
 }
 
 /// Where the app's storage services come from.
-enum Backend {
+enum Backend: Sendable {
     /// CloudClient: Nextcloud via NextcloudKit, app password in the Keychain.
     case nextcloud
     /// The Core mocks (DEBUG only).
@@ -70,6 +96,14 @@ enum Backend {
         switch self {
         case .nextcloud: NextcloudLoginService()
         case .mock: MockCloudLoginService(approvalDelay: .seconds(3))
+        }
+    }
+
+    /// The account's sync folder storage.
+    func syncStorage(for account: CloudAccount, configuration: SyncConfiguration) throws -> any CloudFileService {
+        switch self {
+        case let .mock(cloud): cloud
+        case .nextcloud: try CloudClient(account: account, syncConfiguration: configuration)
         }
     }
 
@@ -99,9 +133,10 @@ struct RootView: View {
     let accounts: AccountStore
     let login: any CloudLoginService
     let readerSettings: ReaderSettings
-    let sync: any ProgressSyncService
+    let sync: SyncController
     let mockCloud: MockCloudFileService?
 
+    @Environment(\.scenePhase) private var scenePhase
     @State private var path: [Book] = []
     @State private var showingSettings = false
     @State private var showingSignIn = false
@@ -118,11 +153,27 @@ struct RootView: View {
                 }
             }
             .navigationDestination(for: Book.self) { book in
-                ReaderView(book: book, settings: readerSettings, sync: sync)
+                ReaderView(book: book, settings: readerSettings, sync: sync.service) { await sync.waitForDevice() }
             }
         }
+        .task { await sync.setAccount(accounts.account, books: library.books) }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .inactive, .background: sync.flushInBackground()
+            case .active: Task { await sync.retryDevice() }
+            @unknown default: break
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            // First unlock after a restart: the device ID can be read now.
+            Task { await sync.retryDevice() }
+        }
+        .onChange(of: path) { old, new in
+            // Closing a book uploads its position.
+            if new.isEmpty, !old.isEmpty { sync.flushInBackground() }
+        }
         .sheet(isPresented: $showingSettings) {
-            SettingsView(library: library, accounts: accounts, login: login, readerSettings: readerSettings)
+            SettingsView(library: library, accounts: accounts, login: login, readerSettings: readerSettings, sync: sync)
         }
         .sheet(isPresented: $showingSignIn) {
             SignInView(login: login) { accounts.signedIn($0) }
@@ -163,6 +214,8 @@ struct RootView: View {
     /// - `-LilireeLibraryFolder /Books` adds a library folder (the mock server has `/Books`).
     /// - `-LilireeImportSample epub|pdf` imports a sample as if opened from another app.
     /// - `-LilireeShowSignIn YES` / `-LilireeShowSettings YES` open those sheets.
+    /// - With `-LilireeUseMocks YES`: `-LilireeMockSignedIn YES` signs in to the mock server, so sync
+    ///   runs SyncEngine over the mock storage.
     /// - With `-LilireeUseMocks YES`: `-LilireeMockBooks 1500` adds that many books with covers to the mock server's
     ///   `/Books`, and `-LilireeMockLatency 0.3` delays every mock call (seconds), to check
     ///   that the grid stays smooth while covers load.
@@ -170,6 +223,9 @@ struct RootView: View {
         let defaults = UserDefaults.standard
         showingSignIn = defaults.bool(forKey: "LilireeShowSignIn")
         showingSettings = defaults.bool(forKey: "LilireeShowSettings")
+        if mockCloud != nil, defaults.bool(forKey: "LilireeMockSignedIn"), accounts.account == nil {
+            accounts.signedIn(CloudAccount(provider: .nextcloud, serverURL: URL(string: "https://cloud.example.com")!, loginName: "mock"))
+        }
         if let mockCloud {
             let latency = defaults.double(forKey: "LilireeMockLatency")
             if latency > 0 { await mockCloud.setLatency(.milliseconds(Int(latency * 1000))) }
@@ -204,6 +260,7 @@ struct SettingsView: View {
     let accounts: AccountStore
     let login: any CloudLoginService
     @Bindable var readerSettings: ReaderSettings
+    let sync: SyncController
     @Environment(\.dismiss) private var dismiss
     @State private var showingSignIn = false
     @State private var confirmingSignOut = false
@@ -211,13 +268,20 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Account") {
+                Section {
                     if let account = accounts.account {
                         LabeledContent("Server", value: account.serverURL.host() ?? account.serverURL.absoluteString)
                         LabeledContent("User", value: account.loginName)
                         Button("Sign Out", role: .destructive) { confirmingSignOut = true }
                     } else {
                         Button("Sign In…") { showingSignIn = true }
+                    }
+                } header: {
+                    Text("Account")
+                } footer: {
+                    // Sync problems, in plain words. Being offline isn't one.
+                    if !sync.statusLines.isEmpty {
+                        Text(sync.statusLines.joined(separator: "\n"))
                     }
                 }
                 if accounts.account != nil {
@@ -259,10 +323,15 @@ struct SettingsView: View {
     }
 
     /// Removes the app password from the Keychain and the server's books from this device.
+    /// Sync uploads what's pending first, while the password still works.
     private func signOut() {
         guard let account = accounts.account else { return }
         library.removeServerLibrary()
         accounts.signedOut()
-        Task { try? await login.signOut(account) }
+        let books = library.books
+        Task {
+            await sync.setAccount(nil, books: books)
+            try? await login.signOut(account)
+        }
     }
 }
