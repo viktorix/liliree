@@ -4,9 +4,9 @@ This describes the merged SyncEngine implementation, including conditional write
 re-linking and local quarantine, as merged in [#39](https://github.com/viktorix/liliree/pull/39).
 Since [#42](https://github.com/viktorix/liliree/pull/42), the App runs SyncEngine for reading
 positions and per-book metadata: the launch, open, page-turn and flush calls, the "Go there?"
-prompt and percent-only positions. Still to come: the library folder list, typography sync and
-the sync folder choice (PR 2), then re-linking (PR 3). QR setup and the Moon+ import screens
-come later. Where a section describes one of these, it is the integration contract, not a
+prompt and percent-only positions. Phase 2's second PR adds the library folder list,
+typography sync and the sync folder choice in Settings. Still to come: re-linking (PR 3).
+QR setup and the Moon+ import screens come later. Where a section describes one of these, it is the integration contract, not a
 connected screen. See [integration details](../Packages/SyncEngine/README.md).
 
 ---
@@ -27,7 +27,8 @@ connected screen. See [integration details](../Packages/SyncEngine/README.md).
 ### The sync folder
 
 - Default: `/.liliree` at the root of your storage, for example on `https://cloud.example.com`. JSON is a plain text format for structured data.
-- The sync configuration supports choosing a different folder per device. The Settings picker is not connected yet. The choice belongs on the device, because the app needs it before it can read the sync folder.
+- Each device can choose a different folder in Settings → Sync Folder. The choice belongs on the device, because the app needs it before it can read the sync folder. The picker can't choose the top level or an end-to-end encrypted folder, and the folder is checked with `validateFolder` before it's used.
+- Changing it asks first ("Sync will use a different folder. Your data in the old folder stays there."). The current engine uploads what's pending, then a new engine with its own local store starts for the new folder. Nothing is copied between folders. If the new engine can't start, sync stays on the old folder.
 - It can't be the storage root (`/`): sync data belongs in its own folder. It can't be an end-to-end encrypted folder, or inside one, because CloudClient does not support decrypting those folders.
 - CloudClient restricts sync JSON reads and writes to this folder. Book downloads and library listings use your library folders separately.
 
@@ -155,6 +156,15 @@ Reading stats normally stay on demand: `sessions(for:)` lists the book's stats
 folder and reads each device file. Quarantined stats and identities can add recovery
 reads during launch. See [request counts](#13-request-counts).
 
+### Library folders and typography
+
+After each launch pull (when the account's engine starts):
+
+- **Library folders:** the folder list from `library()` wins and replaces this device's list. Books in removed folders leave the library on this device; the server keeps them. Applying the synced list is never saved back. Adding or removing a folder saves the new list.
+- **Nothing synced yet:** this device's folders are published only when a listing of the sync folder shows no `library.json`. If that can't be checked (offline, a server problem) nothing is saved, because a list stamped now could replace another device's list that this device just couldn't read.
+- **Typography, when "Sync Typography" is on:** the synced settings are applied, and every change the user makes is saved. When it's off, `settings.json` is neither read nor written.
+- **Turning "Sync Typography" on:** with no `settings.json` on the server, this device's settings become the synced ones. With synced settings that differ, the user chooses: "Use your synced reading settings, or keep this device's?" Cancel leaves both sides as they were. If the server can't be checked, or its file can't be read yet, the toggle stays off with a short message.
+
 ### Opening a book
 
 ```mermaid
@@ -242,8 +252,8 @@ These rules select the value to keep on the server during upload. For progress, 
 the winner and clears that queued revision, but keeps your local position for the
 resume decision. It does not jump you to the winning server position. Collections
 with a pending local edit are resolved on flush; launch does not replace that edit.
-Settings sync requires the App to honor the typography toggle: the engine itself
-caches settings and accepts explicit saves regardless of that toggle.
+The App honors the typography toggle; the engine itself caches settings and accepts
+explicit saves regardless of it. See "Library folders and typography" below.
 
 ### Examples
 
@@ -405,7 +415,7 @@ The engine moves it unchanged to local `quarantine/` and refills from the server
 After you sign in and pick the same sync folder, a successful first launch restores: positions, markers, metadata, links, collections, the library folder list, and cached settings for the App to apply if typography sync is on. Stats are fetched on demand, and book files download separately. This requires the App integration described at the start of this document.
 
 **What happens if I change the sync folder?**
-Integration must create a new engine with a separate local store for the new folder. The engine does not migrate, copy or delete data between folders. Other devices keep using their chosen folder until you change them too. The Settings control is not connected yet.
+Integration must create a new engine with a separate local store for the new folder. The engine does not migrate, copy or delete data between folders. Other devices keep using their chosen folder until you change them too. Change it in Settings → Sync Folder.
 
 **Can I edit the JSON files by hand?**
 The files are plain text, but later sync can overwrite manual edits. Keep the expected structure, book/device IDs and timestamps. Do not lower `schemaVersion` to bypass protection. A bad remote file preserves local data; most read failures are reported, while invalid remote links are skipped and retried. Use the App's save operations for ordinary changes.
@@ -490,7 +500,12 @@ implemented screens.
 | Library/settings saves advance at least one persisted millisecond; undated files sort oldest | `SafetyTests.savesAdvanceLibraryAndSettingsByAtLeastMillisecond`; `SafetyTests.settingsLaunchUsesNilOldestTimestamps`; `CoreTests.SyncSafetyTests.timestampsRoundTripAndMissingDatesSortOldest` |
 | Library, settings and collections ties keep server | `SafetyTests.equalPersistedSaveTimestampsKeepServer` |
 | Settings use save time rather than upload order and only explicit saves queue writes | `SafetyTests.sharedRaceAdoptsNewerWinner`; `SharedStateTests.settingsWriteOnlyOnSaveRegardlessOfTypographyToggle` |
-| Typography gating belongs to the App; engine does not enforce the toggle | `SharedStateTests.settingsWriteOnlyOnSaveRegardlessOfTypographyToggle`; no production App gating test |
+| Typography gating belongs to the App; engine does not enforce the toggle | `SharedStateTests.settingsWriteOnlyOnSaveRegardlessOfTypographyToggle`; `ReaderUITests.TypographySyncTests.offNeitherReadsNorWrites`; `ReaderUITests.TypographySyncTests.onAppliesAfterLaunchAndSavesChanges`; `ReaderUITests.TypographySyncTests.turningOffStopsSaving`; `ReaderUITests.TypographySyncTests.appliedSettingsAreNotSavedBack` |
+| Typography maps to `settings.json` with the same raw values | `ReaderUITests.TypographySyncTests.mappingKeepsEveryValue` |
+| Turning typography sync on never overwrites either side without asking | `ReaderUITests.TypographySyncTests.turningOnWithNothingOnTheServerSyncsThisDevice`; `ReaderUITests.TypographySyncTests.turningOnWithDifferentServerSettingsAsks`; `ReaderUITests.TypographySyncTests.usingSyncedSettingsAppliesThem`; `ReaderUITests.TypographySyncTests.keepingThisDevicesSettingsSavesThem`; `ReaderUITests.TypographySyncTests.cancellingLeavesBothSides`; `ReaderUITests.TypographySyncTests.sameSettingsTurnOnWithoutAsking`; `ReaderUITests.TypographySyncTests.unknownServerStateStaysOff`; `ReaderUITests.TypographySyncTests.serverFileNotReadYetIsReadBeforeDeciding` |
+| The synced library folder list wins after launch, isn't saved back, and user edits are saved | `LibraryUITests.LibraryFolderSyncTests.folderListRoundTripsBetweenDevices`; `LibraryUITests.LibraryFolderSyncTests.syncedListWinsAndIsNotSavedBack`; `LibraryUITests.LibraryFolderSyncTests.signedOutFolderEditsAreNotSynced` |
+| This device's folders are published only when the server is known to have no `library.json` | `LibraryUITests.LibraryFolderSyncTests.nothingSyncedPublishesOnlyWhenTheServerIsKnownToHaveNone`; `LibraryUITests.LibraryFolderSyncTests.serverHasFileTellsYesNoAndDontKnow` |
+| The sync folder is validated (not `/`, not end-to-end encrypted), and changing it flushes, starts a fresh engine and copies nothing | `LibraryUITests.SyncFolderTests.rootEncryptedAndInvalidFoldersAreRejected`; `LibraryUITests.SyncFolderTests.changingTheFolderFlushesAndStartsAFreshEngine`; `LibraryUITests.SyncFolderTests.aRejectedFolderKeepsTheCurrentEngine`; `LibraryUITests.SyncFolderTests.typographyToggleIsStoredPerAccountOnThisDevice` |
 | Stats combine sessions from all devices; only own-device appends and writes are allowed | `SharedStateTests.statsSumDevicesAndAppendOnlyOwnFileAcrossRestart` |
 | Exact duplicate sessions count once at persisted millisecond precision, including retries | `SharedStateTests.fractionalSessionDatesRemainIdempotent`; `SafetyTests.sameDeviceStatsRaceMergesBothEnginesSessions` |
 | Stats normally read on demand, return offline cache and retain missing-file history | `SharedStateTests.launchCountsIncludeHeartbeatAndSharedFiles`; `SharedStateTests.missingStatsAndOfflineCache`; `MissingFilesTests.missingOrUnreadableStatsKeepCachedSessions` |

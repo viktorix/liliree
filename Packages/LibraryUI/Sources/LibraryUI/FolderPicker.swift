@@ -5,20 +5,30 @@ import SwiftUI
 /// Browse the user's storage and choose a library folder. End-to-end encrypted folders
 /// are shown but can't be opened or chosen.
 public struct FolderPicker: View {
+    /// What the chosen folder is for.
+    public enum Purpose {
+        /// Adds a library folder.
+        case library
+        /// Chooses the folder sync uses. The storage root can't be chosen.
+        case sync(current: String, choose: @MainActor (String) -> Void)
+    }
+
     private let store: LibraryStore
+    private let purpose: Purpose
     @Binding private var isPresented: Bool
     @State private var path: [String] = []
 
-    public init(store: LibraryStore, isPresented: Binding<Bool>) {
+    public init(store: LibraryStore, purpose: Purpose = .library, isPresented: Binding<Bool>) {
         self.store = store
+        self.purpose = purpose
         _isPresented = isPresented
     }
 
     public var body: some View {
         NavigationStack(path: $path) {
-            FolderList(store: store, folder: "/", isPresented: $isPresented)
+            FolderList(store: store, purpose: purpose, folder: "/", isPresented: $isPresented)
                 .navigationDestination(for: String.self) { folder in
-                    FolderList(store: store, folder: folder, isPresented: $isPresented)
+                    FolderList(store: store, purpose: purpose, folder: folder, isPresented: $isPresented)
                 }
         }
     }
@@ -26,6 +36,7 @@ public struct FolderPicker: View {
 
 private struct FolderList: View {
     let store: LibraryStore
+    let purpose: FolderPicker.Purpose
     let folder: String
     @Binding var isPresented: Bool
 
@@ -48,7 +59,10 @@ private struct FolderList: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(String(localized: "Choose", bundle: .module)) {
                         isPresented = false
-                        Task { await store.addFolder(folder) }
+                        switch purpose {
+                        case .library: Task { await store.addFolder(folder) }
+                        case let .sync(_, choose): choose(folder)
+                        }
                     }
                     .disabled(!canChoose)
                 }
@@ -92,11 +106,7 @@ private struct FolderList: View {
                         }
                     }
                 } footer: {
-                    if store.folders.contains(folder) {
-                        Text("This folder is already in your library.", bundle: .module)
-                    } else {
-                        Text("Books in this folder and its subfolders will appear in your library.", bundle: .module)
-                    }
+                    footer
                 }
             }
             .overlay {
@@ -107,9 +117,32 @@ private struct FolderList: View {
         }
     }
 
+    @ViewBuilder
+    private var footer: some View {
+        switch purpose {
+        case .library:
+            if store.folders.contains(folder) {
+                Text("This folder is already in your library.", bundle: .module)
+            } else {
+                Text("Books in this folder and its subfolders will appear in your library.", bundle: .module)
+            }
+        case let .sync(current, _):
+            if folder == "/" {
+                Text("Choose a folder for Liliree's sync data. It can't be the top level of your storage.", bundle: .module)
+            } else if folder == current {
+                Text("Sync already uses this folder.", bundle: .module)
+            } else {
+                Text("Liliree keeps your reading positions and settings in this folder.", bundle: .module)
+            }
+        }
+    }
+
     private var canChoose: Bool {
         guard case .loaded = state else { return false }
-        return !store.folders.contains(folder)
+        switch purpose {
+        case .library: return !store.folders.contains(folder)
+        case let .sync(current, _): return folder != "/" && folder != current
+        }
     }
 
     private func load() async {

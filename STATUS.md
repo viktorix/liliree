@@ -87,13 +87,18 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Settings shows sync problems as a footer under Account: "Sync isn't available: …", "Update Liliree to keep syncing.", or the last failed sync. Offline shows nothing. No alerts.
 - Debug: `-LilireeUseMocks YES` runs SyncEngine over `MockCloudFileService`, with stores under `tmp/LilireeMockSync/`. Add `-LilireeMockSignedIn YES` to sign in to the mock server.
 - Checked in the simulator with mocks: a page turn saves, going to the background uploads, and a relaunch reopens at the saved page without saving again.
-- Next: PR 2 (library folders, typography sync, sync folder), then PR 3 (re-linking). QR setup and the Moon+ import screens come later.
+- Shared settings (PR 2): after each launch pull the synced library folder list is applied, and Settings has a Sync section with "Sync Typography" and "Sync Folder". `App/SyncSettings.swift` is new (synchronized group, no project change).
+- Checked in the simulator with mocks: turning on Sync Typography, choosing a sync folder (top level and encrypted folders blocked, confirmation shown, new store created, toggle kept), and a library folder edit reaching the engine.
+- Next: PR 3 (re-linking). QR setup and the Moon+ import screens come later.
 
 ### LibraryUI
 - `SyncController` owns the engines and switches them when the account changes, flushing the old one first. `SyncServiceProxy` is what screens use; calls wait while an engine starts.
 - Device ID: a UUID in the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronizable), so a backup restored onto another iPhone doesn't bring it. It's read lazily: when iOS launches the app before the first unlock after a restart, sync waits (saves wait too) and starts when protected data becomes available or the app becomes active. Only a real Keychain error shows "Sync isn't available" in Settings, and it's retried at the next activation. No stand-in ID is ever used.
 - Local stores: `Application Support/Sync/<account hash>/<folder hash>/<deviceID>/` and `Sync/local/<deviceID>/` when signed out. Hashes are SHA-256 hex; no server address, login name or folder name appears in a path. `Sync/` is excluded from backup. The per-account sync configuration is `Sync/<account hash>/configuration.json` (default `/.liliree`, typography sync off).
 - Signing in copies positions, markers, metadata and sessions saved while signed out into the account, with their original timestamps, only if newer. A record per account stops a marker removed elsewhere from coming back. Signing out gives books on This Device the account's newer state.
+- Library folders: the list from `library()` wins after each launch pull (`LibraryStore.applySyncedFolders`, never saved back); user edits save `SyncedLibrary` through `onFoldersEdited`. With nothing synced yet, this device's folders are published only when a listing of the sync folder shows no `library.json`; if that can't be checked, nothing is saved.
+- Sync folder: `SyncController.changeSyncFolder` validates (not `/`, not end-to-end encrypted), flushes the old engine, then starts a new engine and store for the new folder. Nothing is copied between folders. If the new engine can't start, sync stays on the old folder. `FolderPicker` has a sync purpose.
+- Typography toggle stored in the account's `configuration.json` (per device, off by default).
 - If the account's engine can't start, saves go to the signed-out store and Settings says sync isn't available; the next launch tries again and copies them forward.
 
 ### ReaderUI
@@ -101,6 +106,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Open: `pullOnOpen` first (waits at most 3 seconds, then opens from this device and can still offer a late result), then the saved position (at most 1 more second while sync is starting; a late position is moved to, or offered if the reader already turned the page). The metadata read is bounded the same way. Percent-only positions are resolved with Readium; if that fails the book opens at the start.
 - "You're on page 212 on iPad. Go there?" (or "at 42%" without a page) appears at the bottom after the book opens. Go There moves, then saves that position as this device's, newest. Stay, or turning the page, saves nothing extra.
 - The opening position is never saved again by itself, so opening a book and leaving can't replace a newer position from another device. Only a page turn saves.
+- Typography sync (`TypographySync`): off, `settings.json` is neither read nor written. On, synced settings are applied after each launch pull and user changes are saved (`ReaderSettings.onUserChange`; `applySynced` doesn't report back). Turning it on asks "Use your synced reading settings, or keep this device's?" when the server's differ; it stays off if the server can't be checked.
 - Known gap: a stop marker removed while signed out isn't carried to the account at sign-in, because `ProgressSyncService` can't tell "removed" from "no marker", so the account's marker can come back. There's no marker screen yet (phase 3). When it starts, Core needs a way to read a removal, such as `markerRemovedAt(for:)`.
 
 ### CloudClient
