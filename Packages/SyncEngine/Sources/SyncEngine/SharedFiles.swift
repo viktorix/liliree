@@ -5,6 +5,7 @@ struct QueuedValue<Value: Codable & Sendable>: Codable, Sendable {
     var value: Value?
     var pending: UUID?
     var remoteSchemaVersion: Int?
+    var remoteIdentity: BookIdentity?
 }
 
 struct MarkerState: Codable, Sendable {
@@ -21,9 +22,13 @@ struct CollectionList: Codable, Sendable {
 
 struct SharedState: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
-        case library, libraryRestoreOnly, libraryFoldersPending, lastSeen, settings, collections, fingerprints, deviceFiles, legacyDevices
+        case pendingHeartbeat, unprotectedWrites, library, libraryRestoreOnly, libraryFoldersPending, lastSeen, settings, collections, fingerprints, deviceFiles, legacyDevices
     }
 
+    var identities: [String: BookIdentity]?
+    var links: [String: QueuedValue<SyncEnvelope<BookLinks>>]?
+    var pendingHeartbeat: SyncedDevice?
+    var unprotectedWrites: [String]?
     var legacyDevices: [String: SyncedDevice]?
     var deviceFiles: [String: SyncedDevice]?
 
@@ -39,4 +44,8 @@ struct SharedState: Codable, Sendable {
     // Keys are bookKey/deviceID. Only this device's records can become pending.
     var stats: [String: QueuedValue<SyncEnvelope<[ReadingSession]>>] = [:]
     var fingerprints: [String: FileFingerprint] = [:]
+}
+
+struct BookLinks: Codable, Sendable {
+    var previousKeys: [BookKey]
 }

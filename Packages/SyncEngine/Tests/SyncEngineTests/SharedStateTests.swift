@@ -196,11 +196,11 @@ struct SharedStateTests {
         try await a.save(settings)
         try await a.flush()
         let bytes = try await fixture.mock.readFile(at: "/.liliree/settings.json")
-        #expect(try SyncJSON.decode(SyncedReaderSettings.self, from: bytes) == settings)
+        #expect(try SyncJSON.decode(SyncedReaderSettings.self, from: bytes).theme == settings.theme)
         await fixture.storage.resetCounts()
         let b = try fixture.engine("b")
         try await b.pullOnLaunch()
-        #expect(await b.settings() == settings)
+        #expect(await b.settings()?.theme == settings.theme)
         #expect(await fixture.storage.writes == ["/.liliree/devices/b.json"])
     }
 
@@ -378,13 +378,14 @@ struct SharedStateTests {
         for key in ["one", "two", "three"] { try await fixture.put(position(key: key)) }
         await fixture.mock.addFile("/.liliree/markers/one.json", data: try SyncJSON.encode(SyncEnvelope(value: MarkerState(marker: StopMarker(bookKey: .init(rawValue: "one"), locator: .init(totalProgression: 0), createdAt: .now)))))
         await fixture.mock.addFile("/.liliree/metadata/two.json", data: try SyncJSON.encode(SyncEnvelope(value: MetadataOverride(bookKey: .init(rawValue: "two"), title: "Title", updatedAt: .now))))
+        await fixture.mock.addFile("/.liliree/links/one.json", data: try SyncJSON.encode(SyncEnvelope(value: BookLinks(previousKeys: [.init(rawValue: "old")]))))
         do { try await fixture.engine("a").pullOnLaunch() }
-        #expect(await fixture.storage.lists.count == 5) // progress, root, devices, markers, metadata
-        #expect(await fixture.storage.reads.count == 9) // progress x3, shared x3, marker, metadata, own device
+        #expect(await fixture.storage.lists.count == 6) // progress, root, devices, markers, metadata
+        #expect(await fixture.storage.reads.count == 10) // progress x3, shared x3, marker, metadata, own device
         #expect(await fixture.storage.writes.count == 1) // own device heartbeat
         await fixture.storage.resetCounts()
         try await fixture.engine("a").pullOnLaunch()
-        #expect(await fixture.storage.lists.count == 5)
+        #expect(await fixture.storage.lists.count == 6)
         #expect(await fixture.storage.reads.isEmpty)
         #expect(await fixture.storage.writes.isEmpty)
     }

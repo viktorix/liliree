@@ -1,7 +1,7 @@
 import Core
 import Foundation
 
-/// Reserves re-link fields even though Core currently supplies only a BookKey.
+/// Per-book payload and registered identity. Older envelopes can have no identity.
 struct SyncEnvelope<Value: Codable & Sendable>: VersionedSyncFile {
     static var supportedSchemaVersion: Int { 1 }
     var schemaVersion = 1
@@ -34,6 +34,11 @@ struct FileFingerprint: Codable, Equatable, Sendable {
     init(_ item: CloudItem) {
         etag = item.etag.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         modifiedAt = etag == nil ? item.modifiedAt.map { String($0.timeIntervalSinceReferenceDate) } : nil
+    }
+    init?(etag: String?) {
+        guard let etag, !etag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        self.etag = etag
+        self.modifiedAt = nil
     }
     var isUsable: Bool { etag != nil || modifiedAt != nil }
 }

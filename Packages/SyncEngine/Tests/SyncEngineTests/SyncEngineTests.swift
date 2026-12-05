@@ -385,6 +385,40 @@ actor RecordingStorage: CloudFileService {
         }
         return bytes
     }
+    var conditions: [WriteCondition] = []
+    var writeFailure: CloudError?
+    var omitEtags = false
+    func setWriteFailure(_ error: CloudError?) { writeFailure = error }
+    func setOmitEtags() { omitEtags = true }
+    func readVersionedFile(at path: String) async throws -> VersionedData {
+        reads.append(path)
+        var value = try await mock.readVersionedFile(at: path)
+        if omitEtags { value.etag = nil }
+        if pauseReadPath == path {
+            pauseReadPath = nil
+            await withCheckedContinuation { continuation in
+                pausedRead = continuation
+                readObserver?.resume()
+                readObserver = nil
+            }
+        }
+        return value
+    }
+    func writeFile(_ data: Data, to path: String, condition: WriteCondition) async throws -> String? {
+        conditions.append(condition)
+        if let writeFailure { throw writeFailure }
+        writes.append(path)
+        if shouldPause {
+            shouldPause = false
+            await withCheckedContinuation { continuation in
+                paused = continuation
+                observer?.resume()
+                observer = nil
+            }
+        }
+        let etag = try await mock.writeFile(data, to: path, condition: condition)
+        return omitEtags ? nil : etag
+    }
     func writeFile(_ data: Data, to path: String) async throws {
         writes.append(path)
         if shouldPause {
