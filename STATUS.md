@@ -91,16 +91,17 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 
 ### LibraryUI
 - `SyncController` owns the engines and switches them when the account changes, flushing the old one first. `SyncServiceProxy` is what screens use; calls wait while an engine starts.
-- Device ID: a UUID in the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronizable), so a backup restored onto another iPhone doesn't bring it. If it can't be read or saved, sync is unavailable and Settings says so; no temporary ID is used.
+- Device ID: a UUID in the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronizable), so a backup restored onto another iPhone doesn't bring it. It's read lazily: when iOS launches the app before the first unlock after a restart, sync waits (saves wait too) and starts when protected data becomes available or the app becomes active. Only a real Keychain error shows "Sync isn't available" in Settings, and it's retried at the next activation. No stand-in ID is ever used.
 - Local stores: `Application Support/Sync/<account hash>/<folder hash>/<deviceID>/` and `Sync/local/<deviceID>/` when signed out. Hashes are SHA-256 hex; no server address, login name or folder name appears in a path. `Sync/` is excluded from backup. The per-account sync configuration is `Sync/<account hash>/configuration.json` (default `/.liliree`, typography sync off).
 - Signing in copies positions, markers, metadata and sessions saved while signed out into the account, with their original timestamps, only if newer. A record per account stops a marker removed elsewhere from coming back. Signing out gives books on This Device the account's newer state.
 - If the account's engine can't start, saves go to the signed-out store and Settings says sync isn't available; the next launch tries again and copies them forward.
 
 ### ReaderUI
-- `ReaderView` takes the `DeviceIdentity`; saved positions carry its ID and name.
-- Open: `pullOnOpen` first (waits at most 3 seconds, then opens from this device and can still offer a late result), then the saved position. Percent-only positions are resolved with Readium; if that fails the book opens at the start.
+- `ReaderView` takes a device provider that waits until the device ID is known; saved positions carry its ID and name, timestamped at the page turn. Saves run in order.
+- Open: `pullOnOpen` first (waits at most 3 seconds, then opens from this device and can still offer a late result), then the saved position (at most 1 more second while sync is starting; a late position is moved to, or offered if the reader already turned the page). The metadata read is bounded the same way. Percent-only positions are resolved with Readium; if that fails the book opens at the start.
 - "You're on page 212 on iPad. Go there?" (or "at 42%" without a page) appears at the bottom after the book opens. Go There moves, then saves that position as this device's, newest. Stay, or turning the page, saves nothing extra.
 - The opening position is never saved again by itself, so opening a book and leaving can't replace a newer position from another device. Only a page turn saves.
+- Known gap: a stop marker removed while signed out isn't carried to the account at sign-in, because `ProgressSyncService` can't tell "removed" from "no marker", so the account's marker can come back. There's no marker screen yet (phase 3). When it starts, Core needs a way to read a removal, such as `markerRemovedAt(for:)`.
 
 ### CloudClient
 - Nextcloud app passwords are saved as synchronizable iCloud Keychain items. Existing device-only items still load and can be removed.

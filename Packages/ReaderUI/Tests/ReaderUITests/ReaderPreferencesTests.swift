@@ -106,6 +106,6 @@ import Testing
 
     @Test func readerViewBuilds() throws {
         let book = try #require(SampleBooks.downloaded.first)
-        _ = ReaderView(book: book, settings: ReaderSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!), sync: MockProgressSyncService(), device: DeviceIdentity(id: "sample-iphone", name: "iPhone")).body
+        _ = ReaderView(book: book, settings: ReaderSettings(defaults: UserDefaults(suiteName: UUID().uuidString)!), sync: MockProgressSyncService(), device: { DeviceIdentity(id: "sample-iphone", name: "iPhone") }).body
     }
 }

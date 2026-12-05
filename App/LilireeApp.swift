@@ -52,7 +52,6 @@ struct LilireeApp: App {
 
     /// SyncEngine for the signed-in account, or a signed-out engine that keeps saves on this device.
     private static func makeSync(backend: Backend) -> SyncController {
-        let device = Result { try DeviceIdentity.current(store: KeychainDeviceIDStore(), name: UIDevice.current.name) }
         var directory = SyncDirectory.default
         #if DEBUG
         if backend.mockCloud != nil {
@@ -60,8 +59,11 @@ struct LilireeApp: App {
             directory = SyncDirectory(root: URL.temporaryDirectory.appending(path: "LilireeMockSync", directoryHint: .isDirectory))
         }
         #endif
+        // The device ID is read later, once the Keychain can be read: iOS can launch the app
+        // before the iPhone's first unlock after a restart.
         return SyncController(
-            device: device,
+            deviceStore: KeychainDeviceIDStore(),
+            deviceName: UIDevice.current.name,
             directory: directory,
             makeEngine: { storage, configuration, device, localDirectory in
                 try SyncEngine(storage: storage, configuration: configuration, device: device, localDirectory: localDirectory)
@@ -151,12 +153,20 @@ struct RootView: View {
                 }
             }
             .navigationDestination(for: Book.self) { book in
-                ReaderView(book: book, settings: readerSettings, sync: sync.service, device: device)
+                ReaderView(book: book, settings: readerSettings, sync: sync.service) { await sync.waitForDevice() }
             }
         }
         .task { await sync.setAccount(accounts.account, books: library.books) }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .inactive || phase == .background { sync.flushInBackground() }
+            switch phase {
+            case .inactive, .background: sync.flushInBackground()
+            case .active: Task { await sync.retryDevice() }
+            @unknown default: break
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            // First unlock after a restart: the device ID can be read now.
+            Task { await sync.retryDevice() }
         }
         .onChange(of: path) { old, new in
             // Closing a book uploads its position.
@@ -181,11 +191,6 @@ struct RootView: View {
         #if DEBUG
         .task(handleLaunchArguments)
         #endif
-    }
-
-    /// Without a device ID, sync is unavailable and nothing saves; Settings says so.
-    private var device: DeviceIdentity {
-        sync.device ?? DeviceIdentity(id: "unavailable", name: UIDevice.current.name)
     }
 
     /// A file shared to the app ("Open in Liliree", Files "Open With") is copied into the

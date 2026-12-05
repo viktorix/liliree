@@ -15,7 +15,7 @@ public struct ReaderView: View {
     private let book: Book
     private let settings: ReaderSettings
     private let sync: any ProgressSyncService
-    private let device: DeviceIdentity
+    private let device: DeviceProvider
 
     @State private var state: LoadState = .loading
     @State private var controlsVisible = true
@@ -36,7 +36,8 @@ public struct ReaderView: View {
         case failed(String)
     }
 
-    public init(book: Book, settings: ReaderSettings, sync: any ProgressSyncService, device: DeviceIdentity) {
+    /// - Parameter device: This device, waiting until it's known. Saves are stamped with it.
+    public init(book: Book, settings: ReaderSettings, sync: any ProgressSyncService, device: @escaping DeviceProvider) {
         self.book = book
         self.settings = settings
         self.sync = sync
@@ -126,11 +127,13 @@ public struct ReaderView: View {
         saveGate = ProgressSaveGate()
         // The server check runs while the book file opens; the start position is chosen after both.
         async let opening = position?.open()
-        async let storedOverride = try? book.key.asyncFlatMap { try await sync.metadataOverride(for: $0) }
+        async let storedOverride = position?.metadataOverride()
         do {
             let publication = try await PublicationLoader().open(book)
-            override = await storedOverride ?? nil
+            let (stored, lateOverride) = await storedOverride ?? (nil, nil)
+            override = stored
             modeOverride = override?.readingMode
+            if let lateOverride { Task { await applyLate(lateOverride) } }
             let opened = await opening
             // A position that can't be resolved opens at the start. Nothing is saved over it
             // until the reader turns a page (see `ProgressSaveGate`).
@@ -140,6 +143,18 @@ public struct ReaderView: View {
             state = .loaded(publication, initialLocation: initialLocation)
             controlsVisible = false
             offer = opened?.offer
+            if let opened, let lateStart = opened.lateStart {
+                // Sync was still starting. Go to the saved position if the reader hasn't moved;
+                // otherwise offer it, so a page turn from the start can't hide it.
+                if let saved = await lateStart.value, saved != opened.offer {
+                    if !saveGate.hasMoved, let target = await publication.resolve(saved.locator) {
+                        if let core = try? BookLocator(target) { saveGate.reopen(at: core) }
+                        navigation = NavigationRequest(locator: target) { _ in }
+                    } else if offer == nil {
+                        offer = saved
+                    }
+                }
+            }
             if let opened, let position, let latePull = opened.latePull {
                 let pulled = await latePull.value
                 if offer == nil, let late = await position.offer(afterLatePull: pulled, openedAt: opened.start) {
@@ -156,7 +171,14 @@ public struct ReaderView: View {
         guard let position, let bookLocator = try? BookLocator(locator), saveGate.shouldSave(bookLocator) else { return }
         // Turning the page answers the prompt with "Stay".
         offer = nil
-        Task { try? await position.save(bookLocator) }
+        position.save(bookLocator)
+    }
+
+    /// A metadata override that arrived after the book opened, unless the reader changed it meanwhile.
+    private func applyLate(_ read: Task<MetadataOverride?, Never>) async {
+        guard let late = await read.value, override == nil else { return }
+        override = late
+        modeOverride = late.readingMode
     }
 
     /// Navigates to the offered position, then saves it as this device's newest position.
@@ -168,7 +190,7 @@ public struct ReaderView: View {
             guard let target = await publication.resolve(offer.locator) else { return }
             navigation = NavigationRequest(locator: target) { moved in
                 guard moved, let saved = try? BookLocator(target) else { return }
-                Task { try? await position.accept(offer, at: saved) }
+                position.accept(offer, at: saved)
             }
         }
     }
@@ -186,15 +208,6 @@ public struct ReaderView: View {
     }
 }
 
-private extension Optional {
-    func asyncFlatMap<U>(_ transform: (Wrapped) async throws -> U?) async rethrows -> U? {
-        guard let self else { return nil }
-        return try await transform(self)
-    }
-}
-
-/// Hosts Readium's EPUB or PDF navigator. In paged mode, edge taps and swipes turn pages;
-/// other taps call `onCenterTap`.
 /// A request to move the navigator, made once per request.
 struct NavigationRequest {
     let id = UUID()
@@ -203,6 +216,8 @@ struct NavigationRequest {
     let completion: @MainActor (Bool) -> Void
 }
 
+/// Hosts Readium's EPUB or PDF navigator. In paged mode, edge taps and swipes turn pages;
+/// other taps call `onCenterTap`.
 struct NavigatorView: UIViewControllerRepresentable {
     let publication: Publication
     let format: BookFormat

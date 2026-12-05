@@ -2,6 +2,10 @@ import Core
 import Foundation
 @preconcurrency import ReadiumShared
 
+/// Supplies this device's identity, waiting until it's known. Sync can't start before the
+/// iPhone's first unlock after a restart; saves wait for the real ID rather than use a stand-in.
+public typealias DeviceProvider = @MainActor () async -> DeviceIdentity
+
 /// Reading position for one open book: what to open at, whether to offer another device's
 /// position, and saving.
 ///
@@ -9,6 +13,9 @@ import Foundation
 /// 1. `pullOnOpen` first. It can restore a position (no prompt) or return one to offer.
 /// 2. Then the saved position is the start position.
 /// 3. An offered position becomes a "Go there?" prompt after the book opens.
+///
+/// Every wait is bounded, so the book opens even while sync is still starting. What arrives
+/// late is still used: see `Opening`.
 @MainActor
 final class ReadingPosition {
     struct Opening {
@@ -18,13 +25,18 @@ final class ReadingPosition {
         var offer: ReadingProgress?
         /// Still running when opening stopped waiting for it. Its result can be offered later.
         var latePull: Task<ReadingProgress?, Never>?
+        /// This device's saved position, still being read when the book opened at the start.
+        var lateStart: Task<ReadingProgress?, Never>?
     }
 
     let key: BookKey
-    let device: DeviceIdentity
+    private let device: DeviceProvider
     private let sync: any ProgressSyncService
+    /// Saves run one after another, so a page turn made while sync is starting can't land
+    /// after a later one.
+    private var lastSave: Task<Void, Never>?
 
-    init(key: BookKey, device: DeviceIdentity, sync: any ProgressSyncService) {
+    init(key: BookKey, device: @escaping DeviceProvider, sync: any ProgressSyncService) {
         self.key = key
         self.device = device
         self.sync = sync
@@ -32,19 +44,39 @@ final class ReadingPosition {
 
     /// Opening waits this long for the server before using what's on this device.
     static let pullTimeout: Duration = .seconds(3)
+    /// After the server check gave up, how long to wait for this device's saved position. It's
+    /// local and normally instant; it only waits while sync is still starting.
+    static let localTimeout: Duration = .seconds(1)
 
-    func open(timeout: Duration = pullTimeout) async -> Opening {
+    func open(timeout: Duration = pullTimeout, localTimeout: Duration = localTimeout) async -> Opening {
         let sync = sync
         let key = key
         // Offline and server problems open from this device's position, without a prompt.
         let pull = Task { (try? await sync.pullOnOpen(for: key)) ?? nil }
         let pulled = await Self.result(of: pull, within: timeout)
-        let start = (try? await sync.progress(for: key)) ?? nil
+        // Read after the pull, which can restore a position.
+        let read = Task { (try? await sync.progress(for: key)) ?? nil }
+        let start = await Self.result(of: read, within: pulled == nil ? localTimeout : timeout)
+        var opening = Opening()
         switch pulled {
-        case let .some(offer):
-            return Opening(start: start, offer: offer)
-        case .none:
-            return Opening(start: start, offer: nil, latePull: pull)
+        case let .some(offer): opening.offer = offer
+        case .none: opening.latePull = pull
+        }
+        switch start {
+        case let .some(start): opening.start = start
+        case .none: opening.lateStart = read
+        }
+        return opening
+    }
+
+    /// The book's metadata override, waiting at most `timeout`. A late value comes in the task.
+    func metadataOverride(timeout: Duration = pullTimeout) async -> (MetadataOverride?, late: Task<MetadataOverride?, Never>?) {
+        let sync = sync
+        let key = key
+        let read = Task { (try? await sync.metadataOverride(for: key)) ?? nil }
+        switch await Self.result(of: read, within: timeout) {
+        case let .some(value): return (value, nil)
+        case .none: return (nil, read)
         }
     }
 
@@ -52,35 +84,40 @@ final class ReadingPosition {
     /// restored from another device after the book had already opened without one.
     func offer(afterLatePull offer: ReadingProgress?, openedAt start: ReadingProgress?) async -> ReadingProgress? {
         if let offer { return offer }
-        guard start == nil, let restored = (try? await sync.progress(for: key)) ?? nil,
-              restored.deviceID != device.id else { return nil }
-        return restored
+        guard start == nil, let restored = (try? await sync.progress(for: key)) ?? nil else { return nil }
+        let device = await device()
+        return restored.deviceID == device.id ? nil : restored
     }
 
     /// "Go there": after navigating, saves the position as this device's, newest.
-    func accept(_ offer: ReadingProgress, at locator: BookLocator) async throws {
-        try await sync.save(ReadingProgress(
-            bookKey: key,
-            locator: locator,
-            percent: locator.locations.totalProgression ?? offer.percent,
-            positionIndex: locator.locations.position ?? offer.positionIndex,
-            updatedAt: .now,
-            deviceName: device.name,
-            deviceID: device.id
-        ))
+    func accept(_ offer: ReadingProgress, at locator: BookLocator) {
+        enqueue(locator, percent: locator.locations.totalProgression ?? offer.percent,
+                positionIndex: locator.locations.position ?? offer.positionIndex, at: .now)
     }
 
-    /// Saves a page turn.
-    func save(_ locator: BookLocator) async throws {
-        try await sync.save(ReadingProgress(
-            bookKey: key,
-            locator: locator,
-            percent: locator.locations.totalProgression ?? 0,
-            positionIndex: locator.locations.position,
-            updatedAt: .now,
-            deviceName: device.name,
-            deviceID: device.id
-        ))
+    /// Saves a page turn, timestamped now even if the device ID arrives later.
+    func save(_ locator: BookLocator) {
+        enqueue(locator, percent: locator.locations.totalProgression ?? 0, positionIndex: locator.locations.position, at: .now)
+    }
+
+    /// Waits for every save so far.
+    func saved() async {
+        await lastSave?.value
+    }
+
+    private func enqueue(_ locator: BookLocator, percent: Double, positionIndex: Int?, at date: Date) {
+        let previous = lastSave
+        let sync = sync
+        let key = key
+        let device = device
+        lastSave = Task { @MainActor in
+            await previous?.value
+            let identity = await device()
+            try? await sync.save(ReadingProgress(
+                bookKey: key, locator: locator, percent: percent, positionIndex: positionIndex,
+                updatedAt: date, deviceName: identity.name, deviceID: identity.id
+            ))
+        }
     }
 
     /// The task's result, or `nil` if it takes longer than `timeout`. The task keeps running.
@@ -169,6 +206,17 @@ struct ProgressSaveGate {
         if Self.samePlace(baseline, locator) { return false }
         moved = true
         return true
+    }
+
+    var hasMoved: Bool { moved }
+
+    /// The book moved to its saved position after opening (the position arrived late). That
+    /// position is the new opening position: reaching it is not a move.
+    mutating func reopen(at start: BookLocator, now: Date = .now) {
+        guard !moved else { return }
+        self.start = start
+        openedAt = now
+        baseline = nil
     }
 
     static func samePlace(_ a: BookLocator, _ b: BookLocator) -> Bool {

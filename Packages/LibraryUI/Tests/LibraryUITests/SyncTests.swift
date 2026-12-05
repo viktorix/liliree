@@ -1,6 +1,7 @@
 import Core
 import CoreMocks
 import Foundation
+import Security
 import SyncEngine
 import Testing
 @testable import LibraryUI
@@ -48,7 +49,50 @@ final class FakeBackground: BackgroundExecution {
 
 private struct FailingIDStore: DeviceIDStore {
     func load() throws -> String? { nil }
-    func save(_ id: String) throws { throw DeviceIDError.keychain(-25308) }
+    func save(_ id: String) throws { throw DeviceIDError.keychain(-34018) }
+}
+
+/// A Keychain that fails like the real one before the first unlock ("interaction not
+/// allowed"), or with a real error, until told otherwise.
+final class ScriptedIDStore: DeviceIDStore, @unchecked Sendable {
+    enum State { case locked, broken, open }
+
+    private let lock = NSLock()
+    private var state: State
+    private var id: String?
+    private(set) var reads = 0
+
+    init(_ state: State, id: String? = phone.id) {
+        self.state = state
+        self.id = id
+    }
+
+    func set(_ state: State) { lock.withLock { self.state = state } }
+
+    func load() throws -> String? {
+        try lock.withLock {
+            reads += 1
+            switch state {
+            case .locked: throw DeviceIDError(errSecInteractionNotAllowed)
+            case .broken: throw DeviceIDError(-34018)
+            case .open: return id
+            }
+        }
+    }
+
+    func save(_ id: String) throws {
+        try lock.withLock {
+            guard state == .open else { throw DeviceIDError(errSecInteractionNotAllowed) }
+            self.id = id
+        }
+    }
+}
+
+/// Whether protected data is available, switchable by a test.
+@MainActor
+final class ProtectedData {
+    var available: Bool
+    init(_ available: Bool) { self.available = available }
 }
 
 // MARK: Device identity
@@ -236,12 +280,15 @@ private struct FailingIDStore: DeviceIDStore {
     let background = FakeBackground()
 
     func makeController(
-        device: Result<DeviceIdentity, any Error> = .success(phone),
+        deviceStore: any DeviceIDStore = InMemoryDeviceIDStore(id: phone.id),
+        protectedData: ProtectedData = ProtectedData(true),
         storage: SyncStorageFactory? = nil
     ) -> SyncController {
         let cloud = cloud
         return SyncController(
-            device: device,
+            deviceStore: deviceStore,
+            deviceName: phone.name,
+            protectedDataAvailable: { protectedData.available },
             directory: SyncDirectory(root: root),
             makeEngine: makeEngine,
             storage: storage ?? { _, _ in cloud },
@@ -292,11 +339,89 @@ private struct FailingIDStore: DeviceIDStore {
         #expect(try await controller.service.progress(for: key)?.percent == 0.5)
     }
 
-    @Test func missingDeviceIDMakesSyncUnavailable() async throws {
-        let controller = makeController(device: .failure(DeviceIDError.keychain(-25308)))
+    // MARK: Device ID before the first unlock
+
+    @Test func saveMadeBeforeTheIDIsReadableIsPersistedOnceItIs() async throws {
+        let store = ScriptedIDStore(.locked)
+        let protectedData = ProtectedData(false)
+        let controller = makeController(deviceStore: store, protectedData: protectedData)
+        await controller.setAccount(account, books: [])
+        #expect(controller.device == nil)
+        // Launched before the first unlock: the Keychain isn't even tried, and nothing is shown.
+        #expect(store.reads == 0)
+        #expect(controller.statusLines.isEmpty)
+
+        // A page turn while sync waits for the ID, stamped the way ReaderUI does it.
+        let turned = Date(timeIntervalSince1970: 1_800_000_000)
+        let save = Task { @MainActor in
+            let device = await controller.waitForDevice()
+            try await controller.service.save(ReadingProgress(
+                bookKey: key, locator: .init(totalProgression: 0.3), percent: 0.3,
+                updatedAt: turned, deviceName: device.name, deviceID: device.id))
+        }
+
+        // Protected data arrives, but the read races the unlock: still not a failure.
+        protectedData.available = true
+        await controller.retryDevice()
+        #expect(controller.device == nil)
+        #expect(controller.statusLines.isEmpty)
+
+        store.set(.open)
+        await controller.retryDevice()
+        try await save.value
+        #expect(controller.device?.id == phone.id)
+        let saved = try #require(try await controller.service.progress(for: key))
+        #expect(saved.updatedAt == turned)
+        #expect(saved.deviceID == phone.id)
+        await controller.flush()
+        let uploaded = String(decoding: try await cloud.readFile(at: "/.liliree/progress/\(key.rawValue).json"), as: UTF8.self)
+        #expect(uploaded.contains(phone.id))
+        #expect(!uploaded.contains("unavailable"))
+    }
+
+    @Test func noSaveCarriesAPlaceholderID() async throws {
+        let store = ScriptedIDStore(.locked, id: nil)
+        let protectedData = ProtectedData(false)
+        let controller = makeController(deviceStore: store, protectedData: protectedData)
+        await controller.setAccount(nil, books: [])
+        let waiting = Task { @MainActor in await controller.waitForDevice() }
+        try await Task.sleep(for: .milliseconds(100))
+        // No ID was invented while locked.
+        #expect(controller.device == nil)
+
+        protectedData.available = true
+        store.set(.open)
+        await controller.retryDevice()
+        let device = await waiting.value
+        #expect(UUID(uuidString: device.id) != nil)
+        #expect(try store.load() == device.id)
+    }
+
+    @Test func readsWhileTheIDIsPendingFinishOnceItIsReadable() async throws {
+        let store = ScriptedIDStore(.locked)
+        let protectedData = ProtectedData(false)
+        let controller = makeController(deviceStore: store, protectedData: protectedData)
+        await controller.setAccount(nil, books: [])
+        let read = Task { try await controller.service.progress(for: key) }
+        protectedData.available = true
+        store.set(.open)
+        await controller.retryDevice()
+        #expect(try await read.value == nil)
+    }
+
+    @Test func realKeychainErrorShowsTheSettingsMessageAndRetries() async throws {
+        let store = ScriptedIDStore(.broken)
+        let controller = makeController(deviceStore: store)
         await controller.setAccount(account, books: [])
         #expect(controller.statusLines.first?.hasPrefix("Sync isn't available") == true)
-        await #expect(throws: (any Error).self) { try await controller.service.save(progress(0.5, at: .now)) }
+        #expect(controller.device == nil)
+
+        // The next activation tries again.
+        store.set(.open)
+        await controller.retryDevice()
+        #expect(controller.statusLines.isEmpty)
+        try await controller.service.save(progress(0.5, at: .now))
+        #expect(try await controller.service.progress(for: key)?.percent == 0.5)
     }
 
     @Test func newerSchemaOnServerAsksForAnUpdate() async throws {

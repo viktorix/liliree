@@ -28,7 +28,7 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
 
     @Test func openOffersFurtherPositionAndStartsFromLocal() async {
         let sync = MockProgressSyncService.phase2Preview()
-        let opening = await ReadingPosition(key: key, device: phone, sync: sync).open()
+        let opening = await ReadingPosition(key: key, device: { phone }, sync: sync).open()
         #expect(opening.start?.percent == 0.2)
         #expect(opening.offer?.deviceName == "Viktor's iPad")
         #expect(opening.offer.map(ResumePrompt.message) == "You're on page 7 on Viktor's iPad. Go there?")
@@ -36,11 +36,12 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
 
     @Test func goThereSavesAFreshPositionAsThisDevice() async throws {
         let sync = MockProgressSyncService.phase2Preview()
-        let position = ReadingPosition(key: key, device: phone, sync: sync)
+        let position = ReadingPosition(key: key, device: { phone }, sync: sync)
         let opening = await position.open()
         let offered = try #require(opening.offer)
         let before = Date.now
-        try await position.accept(offered, at: offered.locator)
+        position.accept(offered, at: offered.locator)
+        await position.saved()
         let saved = try #require(try await sync.progress(for: key))
         #expect(saved.locator == offered.locator)
         #expect(saved.percent == 0.75)
@@ -53,7 +54,7 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
     @Test func staySavesNothing() async throws {
         let sync = MockProgressSyncService.phase2Preview()
         let before = try await sync.progress(for: key)
-        _ = await ReadingPosition(key: key, device: phone, sync: sync).open()
+        _ = await ReadingPosition(key: key, device: { phone }, sync: sync).open()
         // "Stay" only dismisses the prompt.
         #expect(try await sync.progress(for: key) == before)
     }
@@ -61,13 +62,13 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
     @Test func offlineOpensFromLocalWithoutPrompt() async {
         let sync = MockProgressSyncService.phase2Preview()
         await sync.setFailure(.offline)
-        let opening = await ReadingPosition(key: key, device: phone, sync: sync).open()
+        let opening = await ReadingPosition(key: key, device: { phone }, sync: sync).open()
         #expect(opening.offer == nil)
     }
 
     @Test func slowServerDoesNotHoldTheBookAndOffersLater() async throws {
         let slow = SlowPull(offer: offer(page: 9, percent: 0.9))
-        let position = ReadingPosition(key: key, device: phone, sync: slow.service)
+        let position = ReadingPosition(key: key, device: { phone }, sync: slow.service)
         await slow.service.save(slow.local)
         let opening = await position.open(timeout: .milliseconds(50))
         #expect(opening.offer == nil)
@@ -75,6 +76,61 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
         let late = try #require(opening.latePull)
         let pulled = await late.value
         #expect(await position.offer(afterLatePull: pulled, openedAt: opening.start)?.positionIndex == 9)
+    }
+
+    // MARK: Sync still starting (device ID not readable yet)
+
+    @Test func pageTurnBeforeTheDeviceIsKnownIsSavedWithTheRealIDInOrder() async throws {
+        let sync = MockProgressSyncService()
+        let gate = DeviceGate()
+        let position = ReadingPosition(key: key, device: { await gate.device() }, sync: sync)
+        let first = BookLocator(href: "c1.xhtml", type: "application/xhtml+xml", locations: .init(progression: 0.2, totalProgression: 0.1))
+        let second = BookLocator(href: "c1.xhtml", type: "application/xhtml+xml", locations: .init(progression: 0.4, totalProgression: 0.2))
+        let before = Date.now
+        position.save(first)
+        position.save(second)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(try await sync.progress(for: key) == nil)
+
+        gate.open(with: phone)
+        await position.saved()
+        let saved = try #require(try await sync.progress(for: key))
+        // The later page turn wins, stamped when it happened, with the real device.
+        #expect(saved.locator == second)
+        #expect(saved.deviceID == phone.id)
+        #expect(saved.deviceName == "iPhone")
+        #expect(saved.updatedAt >= before && saved.updatedAt < gate.openedAt!)
+    }
+
+    @Test func openingWhileSyncIsStartingDoesNotHang() async throws {
+        let sync = PendingSync()
+        let position = ReadingPosition(key: key, device: { phone }, sync: sync)
+        let clock = ContinuousClock()
+        let started = clock.now
+        let opening = await position.open(timeout: .milliseconds(100), localTimeout: .milliseconds(100))
+        let (override, lateOverride) = await position.metadataOverride(timeout: .milliseconds(100))
+        #expect(clock.now - started < .seconds(2))
+        #expect(opening.start == nil && opening.offer == nil && override == nil)
+        // Opens at the start; the saved position and metadata still arrive afterwards.
+        let saved = ReadingProgress(bookKey: key, locator: .init(totalProgression: 0.5), percent: 0.5,
+                                    updatedAt: .now, deviceName: "iPhone", deviceID: phone.id)
+        await sync.start(with: saved)
+        #expect(await opening.lateStart?.value == saved)
+        #expect(await opening.latePull?.value == nil)
+        #expect(await lateOverride?.value?.readingMode == .scroll)
+    }
+
+    @Test func lateStartPositionIsNotSavedAgainWhenTheBookMovesToIt() {
+        let opened = Date(timeIntervalSince1970: 1_000)
+        var gate = ProgressSaveGate(openedAt: opened)
+        let chapterStart = BookLocator(href: "c1.xhtml", type: "application/xhtml+xml", locations: .init(progression: 0, position: 1))
+        let saved = BookLocator(href: "c2.xhtml", type: "application/xhtml+xml", locations: .init(progression: 0.5, position: 9))
+        let next = BookLocator(href: "c2.xhtml", type: "application/xhtml+xml", locations: .init(progression: 0.6, position: 9))
+        let atStart = gate.shouldSave(chapterStart, at: opened.addingTimeInterval(0.2))
+        gate.reopen(at: saved, now: opened.addingTimeInterval(4))
+        let results = [atStart, gate.shouldSave(saved, at: opened.addingTimeInterval(4.1)),
+                       gate.shouldSave(saved, at: opened.addingTimeInterval(8)), gate.shouldSave(next, at: opened.addingTimeInterval(9))]
+        #expect(results == [false, false, false, true])
     }
 
     @Test func timeoutReturnsFinishedResults() async {
@@ -202,4 +258,72 @@ private struct SlowPull {
         func collections() async throws -> [BookCollection] { [] }
         func save(_ collections: [BookCollection]) async throws {}
     }
+}
+
+/// A device ID that becomes known when the test says so.
+@MainActor
+private final class DeviceGate {
+    private var identity: DeviceIdentity?
+    private var waiters: [CheckedContinuation<DeviceIdentity, Never>] = []
+    private(set) var openedAt: Date?
+
+    func device() async -> DeviceIdentity {
+        if let identity { return identity }
+        return await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open(with identity: DeviceIdentity) {
+        self.identity = identity
+        openedAt = .now
+        waiters.forEach { $0.resume(returning: identity) }
+        waiters = []
+    }
+}
+
+/// Sync that hasn't started: every call waits until `start(with:)`, like the app's proxy
+/// before the device ID can be read.
+private actor PendingSync: ProgressSyncService {
+    private var progress: ReadingProgress?
+    private var started = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func start(with progress: ReadingProgress) {
+        self.progress = progress
+        started = true
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+
+    private func ready() async {
+        if started { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func progress(for bookKey: BookKey) async throws -> ReadingProgress? { await ready(); return progress }
+    func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? { await ready(); return nil }
+    func metadataOverride(for bookKey: BookKey) async throws -> MetadataOverride? {
+        await ready()
+        return MetadataOverride(bookKey: bookKey, readingMode: .scroll, updatedAt: .now)
+    }
+    func save(_ progress: ReadingProgress) async throws { await ready(); self.progress = progress }
+
+    func register(_ identities: [BookIdentity]) async throws {}
+    func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate] { [] }
+    func hasSyncedData(for bookKey: BookKey) async throws -> Bool { true }
+    func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {}
+    func pullOnLaunch() async throws {}
+    func flush() async throws {}
+    func library() async throws -> SyncedLibrary? { nil }
+    func save(_ library: SyncedLibrary) async throws {}
+    func settings() async throws -> SyncedReaderSettings? { nil }
+    func save(_ settings: SyncedReaderSettings) async throws {}
+    func applyImport(_ selection: ImportSelection) async throws -> Bool { false }
+    func marker(for bookKey: BookKey) async throws -> StopMarker? { nil }
+    func save(_ marker: StopMarker) async throws {}
+    func removeMarker(for bookKey: BookKey) async throws {}
+    func save(_ override: MetadataOverride) async throws {}
+    func sessions(for bookKey: BookKey) async throws -> [ReadingSession] { [] }
+    func append(_ session: ReadingSession) async throws {}
+    func collections() async throws -> [BookCollection] { [] }
+    func save(_ collections: [BookCollection]) async throws {}
 }

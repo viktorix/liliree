@@ -1,6 +1,7 @@
 import Core
 import Foundation
 import Observation
+import UIKit
 
 /// Creates a sync engine. Supplied by the App, so LibraryUI doesn't depend on SyncEngine.
 /// Called off the main thread: an engine reads its whole local store when it starts.
@@ -19,13 +20,18 @@ public typealias SyncStorageFactory = @Sendable (CloudAccount, SyncConfiguration
 ///
 /// Screens use `service`, which always forwards to the current engine. Problems are shown as
 /// plain status lines in Settings, never as alerts. Being offline isn't a problem.
+///
+/// The device ID is read lazily. iOS can launch the app before the iPhone's first unlock after
+/// a restart, when the Keychain can't be read yet. Until the ID is readable, no engine runs:
+/// `service` holds every call until one does, and nothing is saved under a stand-in ID. Call
+/// `retryDevice()` when protected data becomes available and when the app becomes active.
 @MainActor
 @Observable
 public final class SyncController {
     /// What the screens talk to.
     @ObservationIgnored public let service = SyncServiceProxy()
-    /// This device, or `nil` if its ID couldn't be read.
-    @ObservationIgnored public let device: DeviceIdentity?
+    /// This device, once its ID has been read.
+    public private(set) var device: DeviceIdentity?
 
     /// Why sync can't run, for Settings. Saves still stay on this device when possible.
     public private(set) var unavailableReason: String?
@@ -43,7 +49,12 @@ public final class SyncController {
         return lines
     }
 
-    @ObservationIgnored private let deviceError: (any Error)?
+    @ObservationIgnored private let deviceStore: any DeviceIDStore
+    @ObservationIgnored private let deviceName: String
+    @ObservationIgnored private let protectedDataAvailable: @MainActor () -> Bool
+    @ObservationIgnored private var deviceWaiters: [CheckedContinuation<DeviceIdentity, Never>] = []
+    /// The latest `setAccount` request, applied once the device ID is readable.
+    @ObservationIgnored private var requested: (account: CloudAccount?, books: [Book])?
     @ObservationIgnored private let directory: SyncDirectory
     @ObservationIgnored private let makeEngine: SyncEngineFactory
     @ObservationIgnored private let storage: SyncStorageFactory
@@ -63,25 +74,61 @@ public final class SyncController {
     @ObservationIgnored private var transition: Task<Void, Never>?
     @ObservationIgnored private(set) var launchPull: Task<Void, Never>?
 
+    /// - Parameters:
+    ///   - protectedDataAvailable: Whether the Keychain can be read. The ID is never read
+    ///     while this is false.
     public init(
-        device: Result<DeviceIdentity, any Error>,
+        deviceStore: any DeviceIDStore,
+        deviceName: String,
+        protectedDataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
         directory: SyncDirectory = .default,
         makeEngine: @escaping SyncEngineFactory,
         storage: @escaping SyncStorageFactory,
         background: any BackgroundExecution = UIKitBackgroundExecution()
     ) {
-        switch device {
-        case let .success(identity):
-            self.device = identity
-            deviceError = nil
-        case let .failure(error):
-            self.device = nil
-            deviceError = error
-        }
+        self.deviceStore = deviceStore
+        self.deviceName = deviceName
+        self.protectedDataAvailable = protectedDataAvailable
         self.directory = directory
         self.makeEngine = makeEngine
         self.storage = storage
         self.background = background
+    }
+
+    // MARK: Device
+
+    /// This device, waiting until its ID can be read. Saves are stamped with it, never a stand-in.
+    public func waitForDevice() async -> DeviceIdentity {
+        if let device { return device }
+        return await withCheckedContinuation { deviceWaiters.append($0) }
+    }
+
+    /// Tries again to read the device ID and start sync. Call when protected data becomes
+    /// available and when the app becomes active.
+    public func retryDevice() async {
+        guard device == nil, let requested else { return }
+        await setAccount(requested.account, books: requested.books)
+    }
+
+    /// The device, reading its ID if it can be read now. A locked Keychain isn't a failure;
+    /// only a real Keychain error, with protected data available, is shown in Settings.
+    private func readDevice() -> DeviceIdentity? {
+        if let device { return device }
+        guard protectedDataAvailable() else { return nil }
+        do {
+            let identity = try DeviceIdentity.current(store: deviceStore, name: deviceName)
+            device = identity
+            unavailableReason = nil
+            let waiting = deviceWaiters
+            deviceWaiters = []
+            waiting.forEach { $0.resume(returning: identity) }
+            return identity
+        } catch DeviceIDError.notYetAvailable {
+            return nil
+        } catch {
+            unavailableReason = Self.unavailable((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            return nil
+        }
     }
 
     // MARK: Account
@@ -93,6 +140,7 @@ public final class SyncController {
     /// out into the account. Signing out keeps the account's newer positions for `books` that
     /// stay on this device.
     public func setAccount(_ account: CloudAccount?, books: [Book]) async {
+        requested = (account, books)
         let previous = transition
         let task = Task { @MainActor in
             await previous?.value
@@ -104,14 +152,10 @@ public final class SyncController {
 
     private func apply(_ account: CloudAccount?, books: [Book]) async {
         if let target, target == account { return }
+        // Without the device ID no engine can start. `service` stays suspended, so calls wait
+        // for the engine instead of failing; `retryDevice()` comes back here.
+        guard let device = readDevice() else { return }
         target = .some(account)
-
-        guard let device else {
-            let reason = deviceError.map { ($0 as? LocalizedError)?.errorDescription ?? $0.localizedDescription } ?? ""
-            unavailableReason = Self.unavailable(reason)
-            await service.use(UnavailableSyncService())
-            return
-        }
 
         await service.suspend()
         if let current { await flush(current) }
