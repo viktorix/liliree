@@ -16,6 +16,9 @@ public actor SyncEngine: ProgressSyncService {
     let localDirectory: URL
     var records: [String: ProgressRecord]
     var rootGenerations: [String: UUID] = [:]
+    var knownBookFolders = Set<String>()
+    var knownStatsBooks = Set<String>()
+    var statsMayExist: Bool?
     var shared: SharedState
     private var flushTask: Task<Void, any Error>?
 
@@ -55,7 +58,7 @@ public actor SyncEngine: ProgressSyncService {
             shared = SharedState()
         }
         // Eagerly load durable per-book records, including pending queue revisions.
-        for kind in ["markers", "metadata", "stats"] {
+        for kind in ["markers", "metadata", "stats", "identities", "links"] {
             let directory = localDirectory.appendingPathComponent(kind, isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -63,6 +66,12 @@ public actor SyncEngine: ProgressSyncService {
                 let key = url.deletingPathExtension().lastPathComponent
                 let bytes = try Data(contentsOf: url)
                 switch kind {
+                case "identities":
+                    if shared.identities == nil { shared.identities = [:] }
+                    shared.identities?[key] = try SyncJSON.decode(BookIdentity.self, from: bytes)
+                case "links":
+                    if shared.links == nil { shared.links = [:] }
+                    shared.links?[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<BookLinks>>.self, from: bytes)
                 case "markers":
                     shared.markers[key] = try SyncJSON.decode(QueuedValue<SyncEnvelope<MarkerState>>.self, from: bytes)
                 case "metadata":
@@ -139,17 +148,23 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     private func pushProgress(_ key: String, snapshot: ProgressRecord) async throws {
+        try await retryConflicts { try await self.pushProgressAttempt(key, snapshot: snapshot) }
+    }
+
+    private func pushProgressAttempt(_ key: String, snapshot: ProgressRecord) async throws {
         guard let local = snapshot.local, let revision = snapshot.pending else { return }
         let path = remotePath("progress/\(key).json")
-        let bytes = try await readIfPresent(path)
-        let candidate = SyncEnvelope(value: local)
+        let version = try await readVersionIfPresent(path)
+        let bytes = version?.data
+        var fingerprint = version.flatMap { FileFingerprint(etag: $0.etag) }
+        let candidate = envelope(local, key: key)
         // Guard the header before decoding the payload, including unknown future fields.
         let encoded = try candidate.encodedForWrite(replacing: bytes, using: SyncJSON.encoder())
         let remote = try bytes.map { try SyncJSON.decode(SyncEnvelope<ReadingProgress>.self, from: $0) }
         if let remote { try validateProgress(remote.value, key: key) }
         let winner: SyncEnvelope<ReadingProgress>
         if local.isNewer(than: remote?.value) {
-            try await storage.writeFile(encoded, to: path)
+            fingerprint = try await writeConditionally(encoded, to: path, version: version)
             winner = candidate
         } else {
             winner = remote!
@@ -157,12 +172,15 @@ public actor SyncEngine: ProgressSyncService {
         // Never clear a save made during either network request.
         var current = records[key] ?? ProgressRecord()
         current.remote = winner
-        current.fingerprint = nil
+        current.fingerprint = fingerprint
         if current.pending == revision { current.pending = nil }
         try persist(current, for: key)
     }
 
     public func pullOnLaunch() async throws {
+        knownBookFolders = []
+        knownStatsBooks = []
+        statsMayExist = nil
         var firstError: (any Error)?
         do { try await pullProgressOnLaunch() }
         catch CloudError.offline { return }
@@ -182,6 +200,7 @@ public actor SyncEngine: ProgressSyncService {
                 record.fingerprint = nil
                 try persist(record, for: key)
             }
+            knownBookFolders.insert("progress")
             return
         }
         var firstError: (any Error)?
@@ -213,6 +232,7 @@ public actor SyncEngine: ProgressSyncService {
             catch { if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
+        knownBookFolders.insert("progress")
     }
 
     public func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? {
@@ -234,23 +254,6 @@ public actor SyncEngine: ProgressSyncService {
               position.updatedAt > local.updatedAt,
               position.percent > local.percent else { return nil }
         return position
-    }
-
-    // Temporary until the identity/relink implementation lands after the Core contract.
-    public func register(_ identities: [BookIdentity]) async throws {
-        throw SyncEngineError.relinkNotImplemented
-    }
-
-    public func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate] {
-        throw SyncEngineError.relinkNotImplemented
-    }
-
-    public func hasSyncedData(for bookKey: BookKey) async throws -> Bool {
-        throw SyncEngineError.relinkNotImplemented
-    }
-
-    public func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {
-        throw SyncEngineError.relinkNotImplemented
     }
 
     func remotePath(_ suffix: String) -> String { configuration.folderPath + "/" + suffix }
@@ -278,7 +281,6 @@ public actor SyncEngine: ProgressSyncService {
 }
 
 public enum SyncEngineError: Error, Equatable, Sendable {
-    case relinkNotImplemented
     case localDirectoryScopeMismatch
     case invalidFileComponent(String)
     case mismatchedBookKey

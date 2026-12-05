@@ -41,8 +41,10 @@ Remote progress is `<syncFolder>/progress/<bookKey>.json`:
 ```
 
 All dates use UTC ISO 8601 with milliseconds. Reads also accept whole-second ISO
-8601. The reserved `identity` field needs a later small Core PR supplying
-`BookIdentity` to the engine; today's protocol supplies only `BookKey`. Compatible
+8601. Call `register(_:)` with computed book identities on library load. Each per-book
+envelope this device writes includes its registered `BookIdentity`; older files
+keep `identity: null` until rewritten. Identities are persisted per book locally,
+and cached remote envelopes provide identities written by other devices. Compatible
 fields from newer-schema envelopes can be read, while local saves and imports always persist and queue progress. Uploads refuse
 to replace newer schemas with `SyncSchemaError`, leaving the entry queued. Uploads guard the latest remote header even
 when a future payload cannot decode.
@@ -55,31 +57,33 @@ one read. A missing folder is empty. Providers with neither validator require re
 on every launch. These are the progress-only counts.
 
 The complete launch lists the sync root, `progress/`, `devices/`, `markers/` and
-`metadata/` once each. Root library/settings/collections and all listed device,
+`metadata/` and `links/` once each. Root library/settings/collections and all listed device,
 marker and metadata files are read only when their fingerprints change or are
 missing/unusable. Etags take priority over full-precision modified dates; empty
 etags are unusable. Missing files/folders never erase local values. Library folders and collections
 are queued for restoration without changing the collection timestamp; settings
 remain local and are uploaded only on an explicit App save. Failed listings or
 reads are errors (offline returns normally), never evidence that a file is absent.
-Pending local library, settings and collections saves are preserved during pulls.
-A save or upload during a root read invalidates its result. Uploads clear root
-fingerprints because the provider does not return the new etag, so the next launch
-reads each uploaded root file once.
+Pending library/settings saves are compared by `updatedAt`: a server value at
+least as new wins and clears the queue; an older value leaves the local save pending.
+Undated values are older than every dated value. Collections retain their existing
+whole-list conflict rules.
+A save or upload during a root read invalidates its result. Successful writes store the returned etag as the fingerprint, avoiding a redundant
+read on the next launch. Missing write etags clear the fingerprint.
 
 For three progress books, one marker, one metadata override, all three root JSON
-files present, and no device files before this device's first launch:
+files present, one link, and no device files before this device's first launch:
 
 | Launch | Listings | Reads | Writes |
 | --- | ---: | ---: | ---: |
-| First | 5 | 9 | 1 |
-| Second, unchanged (within 24 hours) | 5 | 0 | 0 |
+| First | 6 | 10 | 1 |
+| Second, unchanged (within 24 hours) | 6 | 0 | 0 |
 
-The first launch reads 3 progress + 3 root + 1 marker + 1 metadata + its own device
-file. If the three root JSON files are absent, the first launch has 6 reads.
-The heartbeat is written before listing devices, allowing its new fingerprint to
-be cached during the same launch. Missing/unusable validators cause reads every
-launch; data safety takes priority over these counts.
+The first launch reads 3 progress + 3 root + 1 marker + 1 metadata + 1 link,
+plus one versioned read for its heartbeat (notFound counts as a read). The returned
+heartbeat etag avoids reading it again in the device listing. Without root JSON
+files, the first launch has 7 reads. Missing/unusable validators require reads on
+every launch. Stats remain on demand; no stats listing is added to launch.
 
 These counts are CloudFileService calls;
 provider authentication or folder validation can add transport requests. Open
@@ -87,11 +91,18 @@ always makes one fresh progress read. Shared getters read the local cache; await
 `pullOnLaunch` before using it to restore the setup on a new device. Stats are read
 on demand by `sessions(for:)`, rather than during launch.
 
-Uploads read before writing and compare timestamps; equal timestamps keep remote.
-`CloudFileService` has no conditional write API, so a simultaneous read/write race
-between devices cannot be made transactional. This limitation also applies to the
-folder list in library.json. Device heartbeats use separate files and cannot
-drop another device entry. No Core files are changed here.
+Every upload reads bytes and their etag together, decides again against that copy,
+and writes with `ifMatch(etag)` or `ifAbsent`. A failed precondition triggers a fresh
+read and decision, with **three total conditional attempts**. Exhaustion throws
+`preconditionFailed` and keeps the item queued. `conditionalWriteUnsupported` stops
+immediately, keeps work queued and never falls back to an unconditional write.
+Library restore uses `ifAbsent`; a racing creation is adopted on retry.
+
+Nextcloud supplies etags and protects these writes atomically. For a provider that
+returns no etag for an existing file, the engine uses `.always` and durably records
+the affected paths in `shared.json`'s `unprotectedWrites`. No such provider is
+currently shipped; inspect those records when integrating a provider. This fallback
+can race and overwrite concurrent edits. Absent files still require `ifAbsent`.
 
 `save(_ library:)` queues folder changes; caller-supplied entries for other devices
 are ignored. Uploads guard the remote schema and write the folder list with an
@@ -100,15 +111,18 @@ empty `devices` array. `library()` assembles the device list from the cached
 replace older legacy entries. Legacy entries already learned are retained locally
 even after library.json stops containing them.
 
-Each device writes only `devices/<deviceID>.json`, a plain `SyncedDevice`, with no
-read-before-write. It writes at launch only when no entry is known, the stored
+Each device writes only `devices/<deviceID>.json`, a plain `SyncedDevice`, with a versioned
+read and conditional write. A newer server heartbeat wins when device IDs coincide. It writes at launch only when no entry is known, the stored
 lastSeen is more than 24 hours old, or its name changed. The successful heartbeat
 is cached durably, so a restart retains the throttle. Device files are fingerprinted
 and checked against their filename IDs on read. A missing devices folder means no
 device files (legacy library entries still apply).
 `save(_ settings:)` is the only way settings become pending. The engine never
 consults `syncTypography`; the App decides when to read/apply/save preferences.
-Settings have no timestamp: the last device to flush wins in phase 2.
+Library and settings saves stamp `updatedAt` with the save time, advancing at least
+one millisecond past the previous local value. Uploads use timestamp last write wins;
+equal timestamps keep the server. A stale pending settings save cannot replace newer
+server preferences, even during launch.
 
 Collections use an envelope whose value contains `collections` and `updatedAt`.
 Each save stamps the list with the later of the current time or the previous list
@@ -134,14 +148,16 @@ stats directory and reads every device file, returning their sessions plus local
 pending sessions. Missing folders mean no remote sessions; offline returns the
 local cache. Missing remote session files never prune cached reading history.
 Unreadable files throw and preserve the cached sessions. No operation writes another device's file. Every per-book file,
-including stats, reserves `identity` and guards newer schemas.
+including stats and links, carries registered `identity` and guards newer schemas.
 
 
 Local storage under `localDirectory`:
 
 ```text
 scope.json                  Sync folder/device scope (App isolates accounts)
-shared.json                 Library, settings, collections, cached/legacy devices, lastSeen, fingerprints
+shared.json                 Library, settings, collections, devices, fingerprints, unprotectedWrites
+identities/<bookKey>.json    Registered per-book identity
+links/<bookKey>.json         Previous keys, remote schema, pending queue revision
 progress/<bookKey>.json      Local position, remote cache, fingerprint, queue revision
 markers/<bookKey>.json       Marker/tombstone, remote schema, queue revision
 metadata/<bookKey>.json      Metadata override, remote schema, queue revision
@@ -152,8 +168,7 @@ Initialization eagerly loads all these per-book JSON records. Construct the engi
 off the main thread. Per-book writes replace only the affected book's file
 atomically; session appends do not rewrite another book or serialize all sessions
 into `shared.json`. Stats files contain cached records for all known devices for
-that book; remote stats remain one file per device. This is PR B's initial local
-layout; no released shared-state cache requires migration.
+that book; remote stats remain one file per device. Older caches without identities, links or missing-etag diagnostics remain readable.
 
 Every shared-state save persists locally and queues without checking the remote
 schema. Uploads check the latest remote header, throw `SyncSchemaError` for a
@@ -172,10 +187,46 @@ devices/<deviceID>.json             Device identity and lastSeen
 progress/<bookKey>.json             Progress envelope
 markers/<bookKey>.json              Marker or permanent tombstone
 metadata/<bookKey>.json             Metadata envelope
+links/<bookKey>.json                Identity envelope; value contains previousKeys
 stats/<bookKey>/<deviceID>.json     Sessions owned by that device
 ```
 
+Re-linking copies the previous key's newer progress, marker/removal and metadata
+forward as queued local saves, preserving timestamps. Equal timestamps keep the
+new key's value. It never changes or deletes the previous key's files. Calling it
+again makes no new saves. `links/<newKey>.json` contains an envelope such as:
+
+```json
+{"schemaVersion":1,"identity":null,"value":{"previousKeys":["previous-key"]}}
+```
+
+Links merge as a set union through conditional writes. Launch fingerprints `links/`
+like markers/metadata. `sessions(for:)` follows links transitively, reads every linked
+key's stats, deduplicates sessions and returns them with the requested key. Cycles
+are safe. No other device's stats files are copied or written. Locally cached
+identities take priority over cached server envelopes for candidates; matches rank
+by nonempty file ID, EPUB identifier, then file name, newest progress first within
+each level, and key order for ties. Candidate lookup adds no network requests.
+
+`hasSyncedData` includes progress, markers/removals, metadata and sessions, including
+cached remote values. Before a complete launch scan, after scan errors, or when
+stats could exist in an unlisted book folder, it conservatively returns true.
+Identity registration alone does not count. An on-demand sessions read can establish
+that a book's stats folder is empty. The App can auto-relink only a unique top file
+ID/EPUB match into a verified empty key; otherwise it offers confirmation.
+
 ## FAQ
+
+**What happens when a book's file changes?**
+
+Its content hash becomes a new book key. Liliree can recognize the earlier edition
+by Nextcloud file ID, EPUB identifier or file name. A unique file ID/EPUB match can
+continue automatically when the destination is known to be empty; otherwise the
+App offers the old file name and position for confirmation. Continuing carries
+newer positions, markers and metadata forward and links the reading history.
+The earlier edition's sync files stay untouched, and newer destination data wins.
+The link survives restarts and syncs to other devices.
+
 
 **Why are removed stop markers never deleted from the sync folder?**
 
@@ -200,7 +251,7 @@ version instead of writing its own copy over it.
 A library restoration is durably marked restore-only. Flush reads the remote
 file first: it adopts an existing version without writing, or restores the local
 copy if the file is still absent. An explicit library save clears restore-only
-and keeps the usual last-flush-wins behavior. Collection restoration keeps its original timestamp so a newer list from another
+and uses timestamp last write wins. Collection restoration keeps its original timestamp so a newer list from another
 device still wins. Local markers, permanent tombstones, metadata, progress and
 cached reading sessions are also retained when their files disappear. Unreadable
 files preserve local data and surface an error rather than acting as deletions.

@@ -16,7 +16,7 @@ struct LibraryRestoreTests {
         #expect(await fixture.storage.writes.isEmpty)
         #expect(await a.shared.library.pending == nil)
         #expect(await a.shared.libraryRestoreOnly == false)
-        #expect(await a.shared.fingerprints["/.liliree/library.json"] == nil)
+        #expect(await a.shared.fingerprints["/.liliree/library.json"] != nil)
     }
 
     @Test func libraryRestoreWritesWhenStillMissing() async throws {
@@ -30,7 +30,7 @@ struct LibraryRestoreTests {
         #expect(await a.shared.libraryRestoreOnly == false)
     }
 
-    @Test func librarySaveAfterRestoreStillOverwrites() async throws {
+    @Test func librarySaveAfterRestoreUsesTimestamp() async throws {
         let (fixture, a, b) = try await queuedRestores()
         defer { fixture.clean() }
         try await a.save(SyncedLibrary(folders: ["/A"]))
@@ -41,8 +41,8 @@ struct LibraryRestoreTests {
         try await b.save(SyncedLibrary(folders: ["/B"]))
         try await b.flush()
         try await a.flush()
-        #expect(try await remoteLibrary(fixture).folders == ["/A"])
-        #expect(await a.library()?.folders == ["/A"])
+        #expect(try await remoteLibrary(fixture).folders == ["/B"])
+        #expect(await a.library()?.folders == ["/B"])
     }
 
     @Test func libraryRestoreFlagSurvivesRestart() async throws {

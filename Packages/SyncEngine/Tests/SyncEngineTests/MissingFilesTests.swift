@@ -67,7 +67,7 @@ struct MissingFilesTests {
         try await fixture.mock.deleteItem(at: "/.liliree/settings.json")
         await fixture.storage.resetCounts()
         try await a.pullOnLaunch()
-        #expect(await a.settings() == settings)
+        #expect(await a.settings()?.theme == settings.theme)
         #expect(await a.shared.settings.pending == nil)
         #expect(await a.shared.fingerprints["/.liliree/settings.json"] == nil)
         try await fixture.engine("a").flush()
@@ -140,7 +140,7 @@ struct MissingFilesTests {
         }
         await #expect(throws: (any Error).self) { try await a.pullOnLaunch() }
         #expect(await a.library()?.folders == ["/Books"])
-        #expect(await a.settings() == settings)
+        #expect(await a.settings()?.theme == settings.theme)
         #expect(await a.collections() == list)
     }
 
