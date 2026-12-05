@@ -16,7 +16,7 @@ scope check detects changed folder/device IDs; account isolation belongs to the 
 because `CloudFileService` does not expose an account identifier.
 
 Create the engine off the main thread: initialization synchronously reads every
-per-book record from disk (1,000+ files in a large library).
+per-book record from disk and reconciles persisted links (1,000+ files in a large library).
 
 Call `pullOnLaunch()` at launch, `pullOnOpen(for:)` before opening a book, and
 `save(_ progress:)` on every page turn. Launch only seeds missing local positions;
@@ -193,10 +193,18 @@ links/<bookKey>.json                Identity envelope; value contains previousKe
 stats/<bookKey>/<deviceID>.json     Sessions owned by that device
 ```
 
-Re-linking copies the previous key's newer progress, marker/removal and metadata
-forward as queued local saves, preserving timestamps. Equal timestamps keep the
-new key's value. It never changes or deletes the previous key's files. Calling it
-again makes no new saves. `links/<newKey>.json` contains an envelope such as:
+Re-linking first atomically persists `links/<newKey>.json` locally with its pending
+upload revision. This record is the durable intent, written before any copies.
+It then reconciles every local link: newer previous-key progress, marker/removal
+and metadata are copied forward as queued local saves with their original
+timestamps. Equal timestamps keep the new key's value. The previous key's files
+stay unchanged. Reconciliation runs at the end of `relink`, synchronously at init
+after loading every cached record, and at the end of `pullOnLaunch`, including
+cached-link reconciliation when offline. Links learned from another device trigger
+the same copy-forward on launch. An interruption after recording the link or after
+any copy completes automatically on the next init; the App need not relink again.
+Chains reconcile in one pass and cycles terminate. Repeated reconciliation makes
+no new saves unless a source value has become newer. `links/<newKey>.json` contains an envelope such as:
 
 ```json
 {"schemaVersion":1,"identity":null,"value":{"previousKeys":["previous-key"]}}
@@ -211,10 +219,20 @@ by nonempty file ID, EPUB identifier, then file name, newest progress first with
 each level, and key order for ties. Candidate lookup adds no network requests.
 
 `hasSyncedData` includes progress, markers/removals, metadata and sessions, including
-cached remote values. Before a complete launch scan, after scan errors, or when
-stats could exist in an unlisted book folder, it conservatively returns true.
-Identity registration alone does not count. An on-demand sessions read can establish
-that a book's stats folder is empty. The App can auto-relink only a unique top file
+cached remote values. Before a complete launch scan or after state-scan errors,
+it conservatively returns true. When only unknown stats remain, it lists
+`stats/<key>/` for the key and each linked key, recording successful and missing
+folders in `knownStatsBooks`. An empty/missing folder permits checking the next key;
+any entry is evidence of data, and any other error (including offline) returns true.
+Nonempty results stay remembered even without reading the files. Empty results are
+reused until the next launch. Local state and links are checked again after each
+await, so a concurrent save cannot become a false "no data".
+
+Worst case: one listing per previously unchecked distinct key in the transitive
+link set, including the requested key (`1 + linked key count`), and **zero reads or
+writes**. It stops on data or error; a known-absent stats root needs no listing.
+Launch request counts above are unchanged because these checks are on demand.
+Identity registration alone does not count. The App can auto-relink only a unique top file
 ID/EPUB match into a verified empty key; otherwise it offers confirmation.
 
 ## FAQ
