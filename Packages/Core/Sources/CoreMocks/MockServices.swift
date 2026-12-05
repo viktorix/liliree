@@ -44,6 +44,8 @@ public actor MockProgressSyncService: ProgressSyncService {
     private var storedLibrary: SyncedLibrary?
     private var storedSettings: SyncedReaderSettings?
     private let device: DeviceIdentity
+    private var identitiesByKey: [BookKey: BookIdentity] = [:]
+    private var markerRemovals: [BookKey: Date] = [:]
     private var markers: [BookKey: StopMarker] = [:]
     private var overrides: [BookKey: MetadataOverride] = [:]
     private var sessionsByKey: [BookKey: [ReadingSession]] = [:]
@@ -56,8 +58,12 @@ public actor MockProgressSyncService: ProgressSyncService {
         localProgress: [BookKey: ReadingProgress] = [:],
         remoteProgress: [BookKey: ReadingProgress] = [:],
         library: SyncedLibrary? = nil,
-        settings: SyncedReaderSettings? = nil
+        settings: SyncedReaderSettings? = nil,
+        identities: [BookIdentity] = []
     ) {
+        for identity in identities {
+            if let key = identity.key { identitiesByKey[key] = identity }
+        }
         self.device = device
         progressByKey = localProgress
         remoteProgressByKey = remoteProgress
@@ -88,6 +94,112 @@ public actor MockProgressSyncService: ProgressSyncService {
             library: .init(folders: ["/Books"], devices: [.init(identity: phone, lastSeen: now), .init(identity: tablet, lastSeen: now)]),
             settings: .init(font: .georgia, fontSize: 1.2, lineSpacing: .relaxed, theme: .dark, defaultReadingMode: .scroll)
         )
+    }
+
+    /// A unique EPUB match for the first sample book, plus a weaker file-name candidate.
+    public static func relinkPreview() -> MockProgressSyncService {
+        makeRelinkPreview(ambiguous: false)
+    }
+
+    /// Two EPUB matches for the first sample book, requiring the App to ask which one to use.
+    public static func ambiguousRelinkPreview() -> MockProgressSyncService {
+        makeRelinkPreview(ambiguous: true)
+    }
+
+    private static func makeRelinkPreview(ambiguous: Bool) -> MockProgressSyncService {
+        guard let book = SampleBooks.downloaded.first, let key = book.key else {
+            preconditionFailure("Missing sample EPUB key")
+        }
+        let oldEPUB = BookKey(rawValue: "previous-epub")
+        let oldName = BookKey(rawValue: "previous-name")
+        let now = Date.now
+        return MockProgressSyncService(localProgress: [
+            oldEPUB: .init(bookKey: oldEPUB, locator: .init(totalProgression: 0.42), percent: 0.42,
+                           updatedAt: now, deviceName: "iPad"),
+            oldName: .init(bookKey: oldName, locator: .init(totalProgression: 0.2), percent: 0.2,
+                           updatedAt: now.addingTimeInterval(-60), deviceName: "iPhone")
+        ], identities: [
+            .init(key: key, epubIdentifier: book.epubIdentifier, fileName: book.fileName),
+            .init(key: oldEPUB, epubIdentifier: book.epubIdentifier, fileName: "Earlier edition.epub"),
+            .init(key: oldName, epubIdentifier: ambiguous ? book.epubIdentifier : nil, fileName: book.fileName)
+        ])
+    }
+
+    public func register(_ identities: [BookIdentity]) async throws {
+        try check()
+        for identity in identities {
+            if let key = identity.key { identitiesByKey[key] = identity }
+        }
+    }
+
+    private func latestProgress(for key: BookKey) -> ReadingProgress? {
+        let local = progressByKey[key]
+        if let remote = remoteProgressByKey[key], remote.isNewer(than: local) { return remote }
+        return local
+    }
+
+    public func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate] {
+        try check()
+        return identitiesByKey.compactMap { key, previous -> RelinkCandidate? in
+            guard key != identity.key, containsSyncedData(for: key) else { return nil }
+            let match: RelinkCandidate.Match
+            if let id = identity.nextcloudFileID, !id.isEmpty, id == previous.nextcloudFileID {
+                match = .nextcloudFileID
+            } else if let id = identity.epubIdentifier, !id.isEmpty, id == previous.epubIdentifier {
+                match = .epubIdentifier
+            } else if !identity.fileName.isEmpty, identity.fileName == previous.fileName {
+                match = .fileName
+            } else { return nil }
+            return .init(previousKey: key, fileName: previous.fileName, match: match, progress: latestProgress(for: key))
+        }.sorted {
+            if $0.match != $1.match { return $0.match > $1.match }
+            switch ($0.progress?.updatedAt, $1.progress?.updatedAt) {
+            case let (lhs?, rhs?) where lhs != rhs: return lhs > rhs
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return $0.previousKey.rawValue < $1.previousKey.rawValue
+            }
+        }
+    }
+
+    public func hasSyncedData(for bookKey: BookKey) async throws -> Bool {
+        try check()
+        return containsSyncedData(for: bookKey)
+    }
+
+    private func containsSyncedData(for bookKey: BookKey) -> Bool {
+        progressByKey[bookKey] != nil || remoteProgressByKey[bookKey] != nil
+            || markers[bookKey] != nil || markerRemovals[bookKey] != nil
+            || overrides[bookKey] != nil || !sessionsByKey[bookKey, default: []].isEmpty
+    }
+
+    public func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {
+        try check()
+        guard newKey != previousKey else { return }
+        let destination = latestProgress(for: newKey)
+        if var progress = latestProgress(for: previousKey), progress.isNewer(than: destination) {
+            progress.bookKey = newKey
+            progressByKey[newKey] = progress
+        } else if let destination {
+            progressByKey[newKey] = destination
+        }
+        let oldMarkerDate = markerRemovals[previousKey] ?? markers[previousKey]?.createdAt
+        let newMarkerDate = markerRemovals[newKey] ?? markers[newKey]?.createdAt
+        if let oldMarkerDate, newMarkerDate.map({ oldMarkerDate > $0 }) ?? true {
+            var marker = markers[previousKey]
+            marker?.bookKey = newKey
+            markers[newKey] = marker
+            markerRemovals[newKey] = markerRemovals[previousKey]
+        }
+        if var override = overrides[previousKey], overrides[newKey].map({ override.updatedAt > $0.updatedAt }) ?? true {
+            override.bookKey = newKey
+            overrides[newKey] = override
+        }
+        var seen = Set(sessionsByKey[newKey, default: []])
+        for var session in sessionsByKey[previousKey, default: []] {
+            session.bookKey = newKey
+            if seen.insert(session).inserted { sessionsByKey[newKey, default: []].append(session) }
+        }
     }
 
     public func setFailure(_ failure: CloudError?) { self.failure = failure }
@@ -171,11 +283,16 @@ public actor MockProgressSyncService: ProgressSyncService {
 
     public func save(_ marker: StopMarker) async throws {
         try check()
+        let previous = markerRemovals[marker.bookKey] ?? markers[marker.bookKey]?.createdAt
+        guard previous.map({ marker.createdAt > $0 }) ?? true else { return }
+        markerRemovals[marker.bookKey] = nil
         markers[marker.bookKey] = marker
     }
 
     public func removeMarker(for bookKey: BookKey) async throws {
         try check()
+        let previous = markerRemovals[bookKey] ?? markers[bookKey]?.createdAt
+        markerRemovals[bookKey] = max(.now, previous?.addingTimeInterval(0.001) ?? .distantPast)
         markers[bookKey] = nil
     }
 

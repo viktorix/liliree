@@ -50,9 +50,34 @@ public struct CloudItem: Hashable, Codable, Sendable, Identifiable {
     public var bookFormat: BookFormat? { isFolder ? nil : BookFormat(fileName: name) }
 }
 
+/// Bytes read from storage, with the version the server gave them.
+public struct VersionedData: Hashable, Sendable {
+    public var data: Data
+    /// Server etag at read time; nil if the server didn't send one.
+    public var etag: String?
+
+    public init(data: Data, etag: String? = nil) {
+        self.data = data
+        self.etag = etag
+    }
+}
+
+/// When a write may happen. Conditions must be checked atomically by storage.
+public enum WriteCondition: Hashable, Sendable {
+    /// Always write.
+    case always
+    /// Only if the file's current etag equals this one.
+    case ifMatch(String)
+    /// Only if the file doesn't exist.
+    case ifAbsent
+}
+
 /// Errors from storage, with plain-language messages. Being offline is a normal state:
 /// callers should show cached content, not an alert, for `.offline`.
 public enum CloudError: Error, Equatable, Sendable, LocalizedError {
+    /// A conflict: retry sync against the latest server version.
+    case preconditionFailed(path: String)
+    case conditionalWriteUnsupported
     case offline
     case unauthorized
     case notFound(path: String)
@@ -62,6 +87,10 @@ public enum CloudError: Error, Equatable, Sendable, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
+        case .preconditionFailed:
+            String(localized: "This file changed on the server. Syncing again.", bundle: .module)
+        case .conditionalWriteUnsupported:
+            String(localized: "This storage can't protect against simultaneous edits.", bundle: .module)
         case .offline:
             String(localized: "You're offline. Showing what's on this device.", bundle: .module)
         case .unauthorized:
@@ -96,7 +125,16 @@ public protocol CloudFileService: Sendable {
     /// Reads a small file (sync JSON) into memory.
     func readFile(at path: String) async throws -> Data
 
+    /// Reads bytes and their server version in the same operation.
+    func readVersionedFile(at path: String) async throws -> VersionedData
+
+    /// Writes atomically under the condition, returning the new server etag when available.
+    /// A failed condition throws `CloudError.preconditionFailed`; unsupported protection throws
+    /// `CloudError.conditionalWriteUnsupported`, never an unconditional fallback.
+    func writeFile(_ data: Data, to path: String, condition: WriteCondition) async throws -> String?
+
     /// Writes a small file (sync JSON), creating missing parent folders.
+    /// Sync code should use the conditional overload to protect against simultaneous edits.
     func writeFile(_ data: Data, to path: String) async throws
 
     func deleteItem(at path: String) async throws
@@ -113,6 +151,20 @@ public protocol CloudFileService: Sendable {
 }
 
 extension CloudFileService {
+    public func readVersionedFile(at path: String) async throws -> VersionedData {
+        VersionedData(data: try await readFile(at: path))
+    }
+
+    public func writeFile(_ data: Data, to path: String, condition: WriteCondition) async throws -> String? {
+        switch condition {
+        case .always:
+            try await writeFile(data, to: path)
+            return nil
+        case .ifMatch, .ifAbsent:
+            throw CloudError.conditionalWriteUnsupported
+        }
+    }
+
     public func download(_ path: String, to destination: URL) async throws {
         try await download(path, to: destination, progress: nil)
     }

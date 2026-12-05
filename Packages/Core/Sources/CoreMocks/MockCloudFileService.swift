@@ -16,6 +16,12 @@ import UniformTypeIdentifiers
 /// Both sample books have a cover for `fetchCover(for:maxPixelSize:)`.
 public actor MockCloudFileService: CloudFileService {
     private var tree = Tree()
+    private var changesBeforeWrite: [String: Data] = [:]
+
+    /// Simulates another device replacing this file immediately before the next write checks its condition.
+    public func changeFileBeforeNextWrite(at path: String, to data: Data) {
+        changesBeforeWrite[Tree.normalize(path)] = data
+    }
 
     /// When set, every call throws this error. Use `.offline` to preview offline states.
     public var failure: CloudError?
@@ -88,9 +94,35 @@ public actor MockCloudFileService: CloudFileService {
         return data
     }
 
-    public func writeFile(_ data: Data, to path: String) async throws {
+    public func readVersionedFile(at path: String) async throws -> VersionedData {
         try await simulateCall()
-        tree.addFile(path, data: data, fileID: tree.nodes[Tree.normalize(path)]?.item.fileID)
+        let path = Tree.normalize(path)
+        guard let node = tree.nodes[path], let data = node.data else { throw CloudError.notFound(path: path) }
+        return VersionedData(data: data, etag: node.item.etag)
+    }
+
+    public func writeFile(_ data: Data, to path: String) async throws {
+        _ = try await writeFile(data, to: path, condition: .always)
+    }
+
+    public func writeFile(_ data: Data, to path: String, condition: WriteCondition) async throws -> String? {
+        try await simulateCall()
+        let path = Tree.normalize(path)
+        if let changed = changesBeforeWrite.removeValue(forKey: path) {
+            tree.addFile(path, data: changed, fileID: tree.nodes[path]?.item.fileID)
+        }
+        switch condition {
+        case .always: break
+        case .ifMatch(let etag):
+            guard tree.nodes[path]?.data != nil, tree.nodes[path]?.item.etag == etag else {
+                throw CloudError.preconditionFailed(path: path)
+            }
+        case .ifAbsent:
+            guard tree.nodes[path] == nil else { throw CloudError.preconditionFailed(path: path) }
+        }
+        // No suspension between checking the condition and replacing the bytes/version.
+        tree.addFile(path, data: data, fileID: tree.nodes[path]?.item.fileID)
+        return tree.nodes[path]?.item.etag
     }
 
     public func deleteItem(at path: String) async throws {
