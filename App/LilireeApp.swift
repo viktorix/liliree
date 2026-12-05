@@ -14,6 +14,7 @@ struct LilireeApp: App {
     @State private var readerSettings: ReaderSettings
     @State private var sync: SyncController
     @State private var typography: TypographySync
+    @State private var relink: RelinkCoordinator
     private let backend: Backend
     private let login: any CloudLoginService
 
@@ -41,32 +42,42 @@ struct LilireeApp: App {
             serverHasSettings: { await sync.serverHasFile("settings.json") }
         )
         readerSettings.onUserChange = { typography.userChanged($0) }
-        Self.syncFolders(of: library, with: sync)
+        let relink = RelinkCoordinator(
+            sync: sync.service,
+            file: LibraryDirectory.default.root.appending(path: "relink-pending.json")
+        )
+        Self.wire(library, sync: sync, relink: relink)
         _accounts = State(initialValue: accounts)
         _library = State(initialValue: library)
         _sync = State(initialValue: sync)
         _readerSettings = State(initialValue: readerSettings)
         _typography = State(initialValue: typography)
+        _relink = State(initialValue: relink)
     }
 
-    /// Folders the user adds or removes go to `library.json`; the library stays clear of the sync folder.
-    private static func syncFolders(of library: LibraryStore, with sync: SyncController) {
+    /// Folders the user adds or removes go to `library.json`; the library stays clear of the
+    /// sync folder; a book with a new key is checked for re-linking.
+    private static func wire(_ library: LibraryStore, sync: SyncController, relink: RelinkCoordinator) {
         library.onFoldersEdited = { folders in Task { await sync.saveEditedFolders(folders) } }
         library.syncFolder = { sync.configuration?.folderPath }
+        library.onNewKey = { relink.keyComputed(for: $0) }
     }
 
     var body: some Scene {
         WindowGroup {
             RootView(
                 library: library, accounts: accounts, login: login,
-                readerSettings: readerSettings, sync: sync, typography: typography, mockCloud: backend.mockCloud
+                readerSettings: readerSettings, sync: sync, typography: typography, relink: relink, mockCloud: backend.mockCloud
             )
                 .onChange(of: accounts.account) { _, account in
                     // Signed in or out: the library and sync talk to the new account (or none).
                     let newLibrary = Self.makeLibrary(cloud: backend.cloud(for: account))
-                    Self.syncFolders(of: newLibrary, with: sync)
+                    Self.wire(newLibrary, sync: sync, relink: relink)
                     library = newLibrary
-                    Task { await sync.setAccount(account, books: newLibrary.books) }
+                    Task {
+                        await sync.setAccount(account, books: newLibrary.books)
+                        await relink.register(newLibrary.books)
+                    }
                 }
         }
     }
@@ -156,6 +167,7 @@ struct RootView: View {
     let readerSettings: ReaderSettings
     let sync: SyncController
     let typography: TypographySync
+    let relink: RelinkCoordinator
     let mockCloud: MockCloudFileService?
 
     @Environment(\.scenePhase) private var scenePhase
@@ -167,7 +179,7 @@ struct RootView: View {
     var body: some View {
         NavigationStack(path: $path) {
             LibraryView(store: library, signIn: accounts.account == nil ? { showingSignIn = true } : nil) { book in
-                path = [book]
+                openBook(book)
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -178,12 +190,26 @@ struct RootView: View {
                 ReaderView(book: book, settings: readerSettings, sync: sync.service) { await sync.waitForDevice() }
             }
         }
-        .task { await sync.setAccount(accounts.account, books: library.books) }
+        .task {
+            await sync.setAccount(accounts.account, books: library.books)
+            await relink.register(library.books)
+        }
         .onChange(of: sync.accountPulls) {
-            // After each launch pull: the synced folder list (merged the first time), then typography if it's on.
+            // After each launch pull: the synced folder list (merged the first time), then typography
+            // if it's on, then this library's identities for re-linking.
             Task {
                 await sync.applyLibraryFolders(to: library)
                 await typography.applyAfterLaunch()
+                await relink.register(library.books)
+            }
+        }
+        .sheet(item: Binding(get: { relink.question }, set: { if $0 == nil { relink.dismiss() } })) { question in
+            RelinkQuestionView(question: question) { candidate in
+                Task { if let book = await relink.answer(candidate) { path = [book] } }
+            } retry: {
+                Task { if await relink.retry() { path = [question.book] } }
+            } cancel: {
+                relink.dismiss()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -222,6 +248,14 @@ struct RootView: View {
         #endif
     }
 
+    /// Opens a book, first asking about re-linking if its file changed. The reader doesn't open
+    /// (or save a position) until that's answered.
+    private func openBook(_ book: Book) {
+        Task {
+            if await relink.prepareToOpen(book) { path = [book] }
+        }
+    }
+
     /// A file shared to the app ("Open in Liliree", Files "Open With") is copied into the
     /// library under "On This Device" and opened.
     private func open(_ url: URL) {
@@ -230,7 +264,7 @@ struct RootView: View {
             do {
                 let book = try await library.importFile(at: url)
                 showingSettings = false
-                path = [book]
+                openBook(book)
             } catch {
                 importError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
@@ -244,7 +278,9 @@ struct RootView: View {
     /// - `-LilireeImportSample epub|pdf` imports a sample as if opened from another app.
     /// - `-LilireeShowSignIn YES` / `-LilireeShowSettings YES` open those sheets.
     /// - With `-LilireeUseMocks YES`: `-LilireeMockSignedIn YES` signs in to the mock server, so sync
-    ///   runs SyncEngine over the mock storage.
+    ///   runs SyncEngine over the mock storage. `-LilireeMockRelink YES` adds two earlier copies of the
+    ///   sample EPUB and one of the sample PDF (file name only), with reading positions, so a first
+    ///   download of either asks "Continue from 42% (Earlier edition.epub)?".
     /// - With `-LilireeUseMocks YES`: `-LilireeMockBooks 1500` adds that many books with covers to the mock server's
     ///   `/Books`, and `-LilireeMockLatency 0.3` delays every mock call (seconds), to check
     ///   that the grid stays smooth while covers load.
@@ -254,6 +290,20 @@ struct RootView: View {
         showingSettings = defaults.bool(forKey: "LilireeShowSettings")
         if mockCloud != nil, defaults.bool(forKey: "LilireeMockSignedIn"), accounts.account == nil {
             accounts.signedIn(CloudAccount(provider: .nextcloud, serverURL: URL(string: "https://cloud.example.com")!, loginName: "mock"))
+        }
+        if mockCloud != nil, defaults.bool(forKey: "LilireeMockRelink") {
+            let earlier: [(String, String?, String, Double)] = [
+                ("a", SampleBooks.epubIdentifier, "Earlier edition.epub", 0.42),
+                ("b", SampleBooks.epubIdentifier, "Another copy.epub", 0.2),
+                ("c", nil, "A Small Sample PDF.pdf", 0.6),
+            ]
+            for (letter, epubIdentifier, name, percent) in earlier {
+                let key = BookKey(rawValue: String(repeating: letter, count: 64))
+                try? await sync.service.register([BookIdentity(key: key, epubIdentifier: epubIdentifier, fileName: name)])
+                try? await sync.service.save(ReadingProgress(
+                    bookKey: key, locator: BookLocator(totalProgression: percent), percent: percent,
+                    updatedAt: .now, deviceName: "iPad", deviceID: "mock-ipad"))
+            }
         }
         if let mockCloud {
             let latency = defaults.double(forKey: "LilireeMockLatency")

@@ -4,9 +4,9 @@ This describes the merged SyncEngine implementation, including conditional write
 re-linking and local quarantine, as merged in [#39](https://github.com/viktorix/liliree/pull/39).
 Since [#42](https://github.com/viktorix/liliree/pull/42), the App runs SyncEngine for reading
 positions and per-book metadata: the launch, open, page-turn and flush calls, the "Go there?"
-prompt and percent-only positions. Phase 2's second PR adds the library folder list,
-typography sync and the sync folder choice in Settings. Still to come: re-linking (PR 3).
-QR setup and the Moon+ import screens come later. Where a section describes one of these, it is the integration contract, not a
+prompt and percent-only positions. [#43](https://github.com/viktorix/liliree/pull/43) added
+the library folder list, typography sync and the sync folder choice in Settings. Phase 2's
+third PR adds re-linking. QR setup and the Moon+ import screens come later. Where a section describes one of these, it is the integration contract, not a
 connected screen. See [integration details](../Packages/SyncEngine/README.md).
 
 ---
@@ -303,15 +303,24 @@ resume suggestions.
 
 A book's key comes from its file's contents. A changed file (a re-download with different contents, or a metadata edit in Calibre) gets a new key. Downloading identical bytes keeps the same key.
 
-**Finding the earlier key.** The app registers each book's identity: Nextcloud file ID, EPUB identifier and file name. For a new key, Liliree looks for earlier keys with synced data and a matching identity, best match first: same file ID, then same EPUB identifier, then same file name.
+**Finding the earlier key.** The App registers each book's identity (Nextcloud file ID, EPUB identifier and file name) for every book with a key: when the library loads, after each launch pull, and whenever a key is computed. For a new key, Liliree looks for earlier keys with synced data and a matching identity, best match first: same file ID, then same EPUB identifier, then same file name.
 
-**Automatic or ask.** The App must continue automatically only when all of these are true:
+**Automatic or ask.** A book gets a new key on its first download, when its file changed, or when it's opened from another app. The App then looks up candidates and continues automatically only when all of these are true:
 
 - the best match is a file ID or EPUB identifier match
 - no other candidate matches at that same level
 - the new key has no synced data yet
 
-Otherwise the App should ask, showing each candidate's file name and position: "Continue from 42% (Earlier edition.epub)?" The engine returns ranked candidates; it does not show or enforce the prompt itself. EPUB identifiers aren't enough on their own: different editions can share one, and some tools write the same placeholder identifier into every book.
+Otherwise, with candidates, the App asks, with one row per candidate ("Continue from 42% (Earlier edition.epub)") and "Start Fresh". A book with no candidates is never asked about. An error from `hasSyncedData` counts as "has data", so it asks. If the candidates can't be looked up at all, it says so and offers "Try Again" or "Start Fresh"; it never continues automatically. The engine returns ranked candidates; the App applies the rule (`RelinkCoordinator`). EPUB identifiers aren't enough on their own: different editions can share one, and some tools write the same placeholder identifier into every book.
+
+**When the question appears.** Before the book opens, as a sheet over the library:
+
+1. A new key is checked right away, usually during the download that happens when you open the book. Automatic cases and books without candidates are settled then.
+2. A book that needs an answer stays on a short list on this device (`Application Support/Library/relink-pending.json`) until it's answered.
+3. Opening that book shows the question instead of the reader. The reader doesn't open, and so can't save a position for the new key, until you answer. A save would make the new key look like it has data and change the outcome.
+4. **Start Fresh** calls nothing and opens the book. Choosing a candidate calls `relink(newKey, continuing:)`, then opens the book at `progress(for: newKey)`, which the engine has already copied forward. **Cancel** leaves the book closed, and the question comes back the next time you open it, including after a restart.
+
+Signed out, the same rules run against the signed-out engine, so only this device's earlier copies can match.
 
 **Checking "no synced data".** Liliree answers "no data" only when it's sure. Before the relevant launch scans finish, after a scan error, or while quarantine recovery is incomplete, it answers "has data". Unknown stats folders are checked on demand, once per distinct linked key per launch, with listings only. Any entry or listing error counts as possible data. Identity registration alone does not count. The App should ask when emptiness cannot be verified.
 
@@ -460,9 +469,7 @@ read. Stats reads, re-link emptiness checks and quarantine recovery are extra.
 
 Names below refer to tests in [SyncEngineTests](../Packages/SyncEngine/Tests/SyncEngineTests)
 unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `ReaderUITests`.
-“No direct test” identifies a gap; related tests do not substitute for it. Re-linking,
-library, settings and sync folder rules are App integration requirements, not yet
-implemented screens.
+“No direct test” identifies a gap; related tests do not substitute for it.
 
 | Rule | Test name |
 |---|---|
@@ -535,7 +542,11 @@ implemented screens.
 | Identical book bytes give identical keys; changed bytes determine a new identity | `CoreTests.BookKeyTests.hashesKnownValue`; `CoreTests.BookKeyTests.fileHashMatchesDataHash` |
 | Registered identities persist and populate all per-book uploads; cached envelopes supply remote identities | `RelinkingTests.registeredIdentityPersistsAndFillsEveryWrittenBookEnvelope`; `RelinkingTests.candidatesUseRemoteIdentitiesRankAndSortByLatestProgress` |
 | Re-link candidates rank file ID, EPUB identifier, then file name | `RelinkingTests.candidatesUseRemoteIdentitiesRankAndSortByLatestProgress` |
-| Only a unique strongest file ID/EPUB match into verified empty state should auto-link; otherwise ask | No production App selection/prompt test; `CoreTests.SyncSafetyTests.ambiguousRelinkPreviewOffersTwoEPUBMatchesWithFileNames` covers mock candidates |
+| Only a unique strongest file ID/EPUB match into verified empty state should auto-link; otherwise ask | `LibraryUITests.RelinkTests.singleStrongMatchIntoAnEmptyKeyContinuesAutomatically`; `LibraryUITests.RelinkTests.twoMatchesAtTheSameLevelAsk`; `LibraryUITests.RelinkTests.aFileNameOnlyMatchAsks`; `LibraryUITests.RelinkTests.existingDataOnTheNewKeyAsks`; `LibraryUITests.RelinkTests.aBookWithNoMatchesIsNeverAsked`; `CoreTests.SyncSafetyTests.ambiguousRelinkPreviewOffersTwoEPUBMatchesWithFileNames` |
+| Errors count as "has data": ask, never auto-relink | `LibraryUITests.RelinkTests.aHasSyncedDataErrorAsks`; `LibraryUITests.RelinkTests.aCandidatesErrorAsksAndCanBeRetried` |
+| Start Fresh calls nothing; choosing a candidate relinks and opens at the copied position | `LibraryUITests.RelinkTests.startFreshCallsNothing`; `LibraryUITests.RelinkTests.choosingACandidateRelinksAndOpensAtTheCopiedPosition` |
+| No position is saved for the new key before the answer; an unanswered question comes back, also after a restart | `LibraryUITests.RelinkTests.noPositionIsSavedBeforeTheAnswer`; `LibraryUITests.RelinkTests.anUnansweredQuestionComesBackAfterARestart`; `LibraryUITests.RelinkTests.booksWithoutANewKeyOpenWithoutChecking` |
+| The App registers identities for every book with a key, and checks each new key from a download or import | `LibraryUITests.RelinkTests.registersEveryBookWithAKey`; `LibraryUITests.RelinkTests.aDownloadReportsItsNewKeyOnce`; `LibraryUITests.RelinkTests.anImportedBookReportsItsKey` |
 | All data kinds count toward occupied state; identity alone does not; incomplete scans stay conservative | `RelinkingTests.hasDataForEveryKindLocallyAndOnServer`; `RelinkingTests.emptyRegisteredKeyIsEmptyAfterCompleteLaunchAndUnknownIsConservative` |
 | Unknown stats checked by listings only, cached per launch, including linked keys; errors count as data | `RelinkRecoveryTests.hasSyncedDataListsUnknownStatsOnDemand`; `RelinkRecoveryTests.hasSyncedDataListsEachLinkedStatsFolderOnce`; `RelinkRecoveryTests.hasSyncedDataOfflineStaysTrue` |
 | Re-link records intent before copying and completes after interruption at init | `RelinkRecoveryTests.relinkInterruptedAfterLinkCompletesAtInit`; `RelinkRecoveryTests.relinkInterruptedAfterProgressCompletesMarkerAndMetadata` |

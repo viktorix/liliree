@@ -89,7 +89,9 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Checked in the simulator with mocks: a page turn saves, going to the background uploads, and a relaunch reopens at the saved page without saving again.
 - Shared settings (PR 2): after each launch pull the synced library folder list is applied, and Settings has a Sync section with "Sync Typography" and "Sync Folder". `App/SyncSettings.swift` is new (synchronized group, no project change).
 - Checked in the simulator with mocks: turning on Sync Typography, choosing a sync folder (top level and encrypted folders blocked, confirmation shown, new store created, toggle kept), and a library folder edit reaching the engine.
-- Next: PR 3 (re-linking). QR setup and the Moon+ import screens come later.
+- Re-linking (PR 3): every book opening, from the library or from another app, goes through `RelinkCoordinator.prepareToOpen`. The question is a sheet over the library, before the reader opens. Identities are registered after each engine start and launch pull. Debug: `-LilireeMockRelink YES` adds earlier copies of both samples with positions.
+- Checked in the simulator with mocks: a first download of the sample PDF asked "Continue from 60% (A Small Sample PDF.pdf)" before opening; choosing it opened on page 2 and recorded the link. A re-download of identical bytes asked nothing.
+- Next: QR setup and the Moon+ import screens.
 
 ### LibraryUI
 - `SyncController` owns the engines and switches them when the account changes, flushing the old one first. `SyncServiceProxy` is what screens use; calls wait while an engine starts.
@@ -101,6 +103,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Known gap: a library folder that is the sync folder or inside it, set up before this rule (for example `/Books` as both), is kept on that device. Settings shows "The library folder /Books is your sync folder or inside it. Choose a different sync folder, or remove that library folder."
 - Sync folder: `SyncController.changeSyncFolder` validates (not `/`, not end-to-end encrypted), flushes the old engine, then starts a new engine and store for the new folder. Nothing is copied between folders. If the new engine can't start, sync stays on the old folder. `FolderPicker` has a sync purpose.
 - Typography toggle stored in the account's `configuration.json` (per device, off by default).
+- Re-linking: `LibraryStore.onNewKey` reports a book's new key (first download, changed file, import). `RelinkCoordinator` registers identities and continues automatically only for a unique file ID/EPUB match into a key with no synced data. Otherwise it asks before the book opens ("Continue from 42% (Earlier edition.epub)" rows and "Start Fresh"). Errors ask. Unanswered checks are kept in `Application Support/Library/relink-pending.json`, so the question comes back at the next open. Signed out, it runs against the signed-out engine.
 - If the account's engine can't start, saves go to the signed-out store and Settings says sync isn't available; the next launch tries again and copies them forward.
 
 ### ReaderUI
