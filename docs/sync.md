@@ -1,0 +1,494 @@
+# How Liliree sync works
+
+This describes the merged SyncEngine implementation, including conditional writes,
+re-linking and local quarantine, as merged in [#39](https://github.com/viktorix/liliree/pull/39). The App still uses a mock sync service (a local stand-in for the real engine): the engine
+is implemented and tested, but cross-device sync is not connected to the reading
+screens yet. Lifecycle calls, prompts and Settings controls below describe the
+integration contract. See [integration details](../Packages/SyncEngine/README.md).
+
+---
+
+## 1. Summary
+
+- Liliree syncs your reading state between devices through small JSON files in a folder on your own storage (Nextcloud today, through WebDAV).
+- **Local-first:** every change saves on your device right away, with no network. The server catches up later.
+- **Data safety first:** when a trade-off is needed, Liliree keeps data over saving requests or storage.
+- **Syncs:** reading progress, stop markers, metadata edits, reading stats, collections, the library folder list, the device list, book links, and reader settings (only with "Sync typography" on).
+- Book files stay in your library folders; sync never edits them.
+- **Never in the sync folder:** your password or any credential, book files, and per-device choices.
+
+---
+
+## 2. Where your data lives
+
+### The sync folder
+
+- Default: `/.liliree` at the root of your storage, for example on `https://cloud.example.com`. JSON is a plain text format for structured data.
+- The sync configuration supports choosing a different folder per device. The Settings picker is not connected yet. The choice belongs on the device, because the app needs it before it can read the sync folder.
+- It can't be the storage root (`/`): sync data belongs in its own folder. It can't be an end-to-end encrypted folder, or inside one, because CloudClient does not support decrypting those folders.
+- CloudClient restricts sync JSON reads and writes to this folder. Book downloads and library listings use your library folders separately.
+
+### Files on the server
+
+A book key is a SHA-256 hash, a fingerprint computed from the book's bytes. A locator describes a reading position inside that book. A
+device ID identifies the installation that wrote a position or session. A heartbeat
+is a device's occasional update to its name and last-seen time.
+
+An etag is a version tag the server gives a file. Liliree uses it to detect changes
+and protect uploads. A schema version is a number describing a JSON file's format.
+A tombstone is a saved removal record: keeping it lets offline devices learn that
+something was removed.
+
+| Path | Holds | Written by |
+|---|---|---|
+| `library.json` | Library folder list and when it was saved (`devices` is empty on new writes; older files may contain legacy device entries) | Any device, when you change folders |
+| `settings.json` | Reader settings (font, size, line spacing, margins, theme, default reading mode) and when they were saved | Devices with "Sync typography" on, when you change a setting |
+| `collections.json` | All collections and their books, plus when the list was saved | Any device, when you change collections |
+| `devices/<deviceID>.json` | One device's ID, name and last-seen time | Only that device |
+| `progress/<bookKey>.json` | Reading position for one book | Any device |
+| `markers/<bookKey>.json` | Stop marker for one book, or a record that it was removed (tombstone) | Any device |
+| `metadata/<bookKey>.json` | Your edits to a book's title, author or similar | Any device |
+| `links/<bookKey>.json` | Earlier keys this book continues from (see section 7) | Any device |
+| `stats/<bookKey>/<deviceID>.json` | Reading sessions for one book on one device | Only that device |
+
+- Per-book files (progress, markers, metadata, links, stats) and `collections.json` use an envelope, an outer JSON object with `schemaVersion`, `identity` and `value`. Collections have no book identity; their identity is null.
+- `identity` records the book's Nextcloud file ID, EPUB identifier and file name, so a book whose file changes can be found again. It is null when no registered or cached identity is available, including older files; later per-book writes fill it when known.
+- `library.json` and `settings.json` carry `schemaVersion` at the top level.
+- Dates use ISO 8601, a standard date notation, in UTC (the common time reference) with milliseconds, for example `2026-12-01T12:34:56.125Z`.
+
+### Files on each device
+
+The App must give the engine a folder in Application Support, separate for each account, sync folder and device. The engine checks folder and device scope; the App must isolate accounts.
+
+| Path | Holds |
+|---|---|
+| `scope.json` | Which sync folder and device this local store belongs to; a mismatch is refused |
+| `shared.json` | Library, settings, collections, the cached device list, change tracking for server files, a failed heartbeat waiting to retry, paths written without etag protection |
+| `progress/<bookKey>.json` | Local position, last known server position, change tracking, and whether an upload is pending |
+| `markers/<bookKey>.json` | Local marker or tombstone, and whether an upload is pending |
+| `metadata/<bookKey>.json` | Local metadata edit, and whether an upload is pending |
+| `identities/<bookKey>.json` | The book's identity, as the app registered it |
+| `links/<bookKey>.json` | Earlier keys this book continues from, and whether an upload is pending |
+| `stats/<bookKey>.json` | Cached sessions for that book from all devices |
+| `quarantine/...` | Local files that couldn't be read, moved aside unchanged (section 9) |
+
+- Each cache file is replaced atomically: a single replacement leaves the old or new complete file, rather than a half-written JSON file. This does not make changes across several files one transaction.
+- Per-book files keep each change small: ending a reading session rewrites only that book's stats file.
+- All per-book caches load when the engine starts; the App should create it off the main thread.
+
+---
+
+## 3. What syncs, and what stays on the device
+
+| Data | Syncs? | Notes |
+|---|---|---|
+| Reading position | Yes | Per book |
+| Stop marker | Yes | Per book; removals sync as tombstones |
+| Metadata edits | Yes | Per book |
+| Reading stats | Yes | Each device writes only its own sessions; totals add up across devices |
+| Collections | Yes | The whole list syncs as one file |
+| Library folder list | Yes | |
+| Device list | Yes | Each device writes only its own entry |
+| Book links | Yes | So every device knows a changed file continues an earlier one |
+| Reader settings | Only with "Sync typography" on | The toggle is per device and off by default |
+| Sync folder choice | No | Per device |
+| "Sync typography" toggle | No | Per device |
+| Device ID | No | The App must generate and persist its own ID once; copies of that ID do appear in synced progress, sessions and device files |
+| Downloaded books | No | Books stay in your library folders; the app downloads them on open |
+| Account and app password | No | The app password is a synchronizable Keychain item, so iCloud Keychain carries it between your Apple devices. It never goes in the sync folder. |
+
+**New-device setup:** Core defines a QR handoff payload with the provider, server URL (HTTPS only), login name, sync folder path and format version. It contains no app password or login token. The QR screens are not connected yet. The account is stored locally; iCloud Keychain can carry the app password, rather than the sync folder.
+
+---
+
+## 4. When sync happens
+
+| Moment | What happens | Network? |
+|---|---|---|
+| Every page turn | Position saved on the device and marked for upload | No |
+| App launch | `pullOnLaunch`: fetch what changed on the server | Yes |
+| Opening a book | `pullOnOpen`: one fresh read of that book's position | Yes |
+| Pause, background, close | `flush`: upload everything marked | Yes |
+
+### Launch
+
+```mermaid
+flowchart TD
+    A[App calls pullOnLaunch] --> B[Retry unreadable local files]
+    B --> C[List progress and read changed files]
+    C --> D[Seed positions missing locally; cache others]
+    D --> E[List root and refresh changed shared files]
+    E --> F[Write heartbeat if due]
+    F --> G[List devices, markers, metadata and links; read changes]
+    G --> H[Refill quarantined data when needed]
+    H --> I[Reconcile book links, including offline cached links]
+```
+
+The diagram shows a successful pull. A network failure can leave earlier successful
+reads in the cache; it does not roll the entire launch back.
+
+1. List `progress/`. Read only files whose etag changed since last time, falling back to modified date only when no usable etag is available. If the server gives neither, read every file, every launch.
+2. For a book with no position on this device, take the server's position. This is how a new device restores your progress.
+3. For a book that already has a local position, keep it, and remember the server's copy for the "Go there?" prompt.
+4. List the sync folder root, and read `library.json`, `settings.json` and `collections.json` only if they changed.
+5. Write this device's `devices/<deviceID>.json` if it's missing, more than 24 hours old, or the device name changed. A failed heartbeat stays queued across restarts and retries on launch or flush. Otherwise the heartbeat writes nothing.
+6. List `devices/`, `markers/`, `metadata/` and `links/`, and read only changed files.
+7. Finish any book links (section 7).
+8. Offline: return without an offline error, keep cached data and queued work, and still finish book links from what's on the device.
+
+Reading stats normally stay on demand: `sessions(for:)` lists the book's stats
+folder and reads each device file. Quarantined stats and identities can add recovery
+reads during launch. See [request counts](#13-request-counts).
+
+### Opening a book
+
+```mermaid
+flowchart TD
+    A[App calls pullOnOpen] --> B[Read this book's progress]
+    B --> C{Local position exists?}
+    C -- No --> D[Store server position if present; no prompt]
+    C -- Yes --> E{Other device, newer time and higher percent?}
+    E -- Yes --> F[Return position for App to offer a resume prompt]
+    E -- No --> G[Keep local position; no prompt]
+    B -- Offline --> G
+```
+
+- One fresh read of `progress/<bookKey>.json`, unless its local path is blocked after a failed quarantine move.
+- No position on this device: take the server's position, no prompt.
+- The server's position is from another device, newer, and further into the book: show "You're on page 212 on iPad. Go there?"
+- The engine returns a suggested position; the App must display the prompt. Accepting should save it with a fresh timestamp and this device's ID. That UI is not connected yet. A legacy position without a device ID can also prompt.
+- Declining isn't remembered: the prompt can return next time if you didn't read further.
+- Offline: no prompt, and nothing changes.
+
+### Flush
+
+```mermaid
+flowchart TD
+    A[App calls flush] --> B{Flush already running?}
+    B -- Yes --> C[Await the same flush]
+    B -- No --> D[Wait two seconds from first call]
+    D --> E[Upload pending progress]
+    E --> F[Upload pending shared state and other book data]
+    F --> G{Result for each item}
+    G -- Offline --> H[Keep work queued; return quietly]
+    G -- Other failure --> I[Keep failed work; report error after independent items]
+    G -- Success --> J[Clear only the uploaded revision]
+```
+
+- Called on pause, going to the background, and close.
+- Calls share one flush while its two-second wait and upload are running. Repeated calls do not restart the wait. One flush can upload several files and pick up saves made during uploads. The App should run it inside a background task, so iOS doesn't suspend the app mid-upload.
+- Uploads progress first, then shared state (heartbeat, library, settings, collections, markers, metadata, stats, links).
+- Offline: returns quietly and keeps everything queued for the next flush.
+- Other errors: the failed item stays queued, other items still upload, and the error is reported.
+
+---
+
+## 5. How conflicts are resolved
+
+### Safe uploads
+
+With usable etags, every upload follows this sequence:
+
+1. Read the server's copy and its etag.
+2. Decide what to write, using the rules below.
+3. Write **only if the file hasn't changed since step 1** (or, for a new file, only if it still doesn't exist).
+4. If another device wrote it in between, start again from step 1 with the fresh copy. After 3 tries, the change stays queued for the next sync.
+
+With usable etags, a write based on a stale copy fails rather than replacing a concurrent edit. The retry then applies the conflict rule; last-write-wins can still discard one edit. If a provider explicitly rejects conditional writes, Liliree retains the queued change. If a provider returns an existing file without a usable etag, the engine makes an unconditional write and records its path in local `shared.json`. That write can race. The shipped provider is Nextcloud; live server checks of its conditional-write responses are still outstanding.
+
+### Rules per file
+
+| Data | Rule | Timestamp used | Tie |
+|---|---|---|---|
+| Progress | Last write wins per book | When the position was saved | Server copy kept |
+| Stop marker | Newest of marker or removal wins | Marker creation time, or removal time (at least 1 ms after the previous state) | Server copy kept |
+| Metadata edit | Last write wins per book | When the edit was saved | Server copy kept |
+| Reading stats | Additive. Each device writes only its own file; sessions from all devices are combined on read. Exact duplicates count once. | n/a | n/a |
+| Collections | The whole list: newest save wins | When the list was saved (at least 1 ms after the previous save), not the collections' own dates | Server kept |
+| Library folder list | Last write wins | When the folder list was saved (at least 1 ms after the previous save) | Server kept |
+| Reader settings | Last write wins | When the settings were saved (at least 1 ms after the previous save) | Server kept |
+| Book links | Combined: every device's earlier keys are kept | n/a | n/a |
+| Device entry | Each device writes only its own file; a newer server heartbeat wins if IDs coincide | `lastSeen`, when the heartbeat was queued | Local heartbeat wins the tie |
+
+Library and settings files without `updatedAt` count as older than any dated value.
+Other timestamp-based payloads require their timestamps. "Last write wins" means the
+save time, rather than the time an upload reaches the server. The App supplies
+progress, marker and metadata dates. The engine stamps library, settings and
+collection saves and marker removals.
+
+These rules select the value to keep on the server during upload. For progress, the engine caches
+the winner and clears that queued revision, but keeps your local position for the
+resume decision. It does not jump you to the winning server position. Collections
+with a pending local edit are resolved on flush; launch does not replace that edit.
+Settings sync requires the App to honor the typography toggle: the engine itself
+caches settings and accepts explicit saves regardless of that toggle.
+
+### Examples
+
+These examples assume the App calls the engine operations and displays its returned
+resume suggestions.
+
+- **Reading on two devices.** You read to page 212 on the iPad and close it, so it uploads. You open the book on the iPhone, which last saw page 150. The server position has a newer timestamp and a higher percent. The iPhone reads the server copy and asks "You're on page 212 on iPad. Go there?"
+- **A newer position that's behind yours.** You flip back a chapter on the iPad. The iPhone sees a newer position, but it's behind its own, so there's no prompt and the iPhone keeps its place. With correctly set clocks, its next save becomes the newest. Liliree only offers to move you forward.
+- **Two devices closing at the same moment.** Both upload the same book's position. One write lands first; the other device sees the file changed, re-reads it, and the newer position wins. The newer timestamp wins even if it represents an earlier page; the older edit is not kept as a separate history.
+- **Removing a marker while another device is offline.** You remove a marker on the iPhone, which writes a tombstone. The iPad comes back online with the old marker. The tombstone is newer, so the iPad drops its copy.
+- **Deleting a collection while another device is offline.** You delete a collection on the iPhone, so the list's save time moves forward. The iPad's older list loses. Catch: if you also edited collections on the iPad while it was offline, the newer of the two whole lists wins, and the other device's changes are lost.
+- **Changing settings on two devices.** You change the font on the iPhone, then the theme on the iPad a minute later. The iPad's whole settings file is newer, so it wins on both devices, including the font it had then.
+- **Reading the same book offline on two devices.** Both save locally. When each uploads, the newer position wins. Both sessions count in your stats, because each device writes its own stats file.
+
+---
+
+## 6. Offline
+
+- You can read downloaded books offline. The engine saves positions, markers, metadata edits, sessions, collections, settings and explicit re-links without network access. Their screens still need the App integration described above. A book you have not downloaded needs a connection.
+- Changes are queued on the device. The queue lives in the same files as the data, so it survives the app being closed or killed.
+- Queued changes upload on the next flush with a connection.
+- Launch and book-open checks skip quietly when offline.
+
+---
+
+## 7. When a book's file changes (re-linking)
+
+A book's key comes from its file's contents. A changed file (a re-download with different contents, or a metadata edit in Calibre) gets a new key. Downloading identical bytes keeps the same key.
+
+**Finding the earlier key.** The app registers each book's identity: Nextcloud file ID, EPUB identifier and file name. For a new key, Liliree looks for earlier keys with synced data and a matching identity, best match first: same file ID, then same EPUB identifier, then same file name.
+
+**Automatic or ask.** The App must continue automatically only when all of these are true:
+
+- the best match is a file ID or EPUB identifier match
+- no other candidate matches at that same level
+- the new key has no synced data yet
+
+Otherwise the App should ask, showing each candidate's file name and position: "Continue from 42% (Earlier edition.epub)?" The engine returns ranked candidates; it does not show or enforce the prompt itself. EPUB identifiers aren't enough on their own: different editions can share one, and some tools write the same placeholder identifier into every book.
+
+**Checking "no synced data".** Liliree answers "no data" only when it's sure. Before the relevant launch scans finish, after a scan error, or while quarantine recovery is incomplete, it answers "has data". Unknown stats folders are checked on demand, once per distinct linked key per launch, with listings only. Any entry or listing error counts as possible data. Identity registration alone does not count. The App should ask when emptiness cannot be verified.
+
+**What relinking does.**
+
+1. Records the link first (`links/<newKey>.json`), so the intent survives a crash.
+2. Copies the earlier key's position, stop marker and metadata to the new key, **only if they're newer** than what the new key has, with their original timestamps. Equal timestamps keep the destination. Marker removals copy too.
+3. Links merge their earlier keys as a set: every distinct earlier key is kept. Chains and cycles are safe. Reading stats aren't copied. Each device's stats stay in its own files, and the new key's stats include the earlier key's sessions.
+4. Never changes or deletes the earlier key's files.
+
+**It finishes itself.** Copying runs again at every app start and launch, so an interrupted relink completes on its own. Other devices learn the link from `links/` and do the same.
+
+**A link keeps working.** After a relink, newer values under the earlier key keep copying to the new key. Usually the earlier file is gone, so this never comes up. If you keep both files and read the old one on another device, the new book follows its position on the next launch.
+
+**No undo yet.** If you relink the wrong book, its position may be copied over; save the correct spot to give it a newer timestamp. This corrects the position but does not remove the ongoing link.
+
+---
+
+## 8. Moon+ Reader import
+
+MoonImport is still a placeholder: it cannot read Moon+ files yet. Core defines the preview and confirmation contract; SyncEngine already applies selected entries.
+
+- The import contract calls for a preview: matched books, unmatched books, and books where your Liliree position is newer.
+- Where your Liliree position is newer, the import is skipped unless you confirm that entry.
+- A confirmed import gets a timestamp later than both your local and last cached server positions (at least 1 second), so it beats those known positions. Apply makes no fresh server read; an unseen newer server position can still win at flush.
+- Imported positions carry the importing device's ID and the preview's source name, for example "Moon+ Reader", as the device name. Other devices then see "You're on page 212 on Moon+ Reader. Go there?"
+- If an import supplies only a percent, apply stores a locator with total progression and no resolved chapter. ReaderUI still needs to resolve it to the exact spot on open.
+- Applied entries use the same durable progress queue and flush as reading positions. Other devices receive them through launch or book-open reads and the same resume rules.
+
+---
+
+## 9. Safety guarantees
+
+| Liliree never... | Why |
+|---|---|
+| Fails a local save because the server has a newer file format | The save persists and queues without checking the server schema. Upload waits. Disk failures or a blocked local path can still prevent saving. |
+| Replaces a changed file using a stale etag | With a usable etag, each write is conditional; a conflict re-reads and decides again. Providers returning no etag are the exception described in section 5. |
+| Falls back to a plain overwrite when conditional writes aren't supported | The change stays queued instead. |
+| Erases local data because a server file is missing | Nothing in the app deletes these files, so a missing file means something went wrong. Library and collections are queued for restoration; settings need an explicit save to queue a new upload. Missing device entries may leave the display cache; your own missing entry is republished on the following launch. |
+| Erases local data because a server file can't be read | Local data stays. Most read errors are reported; invalid remote links are skipped individually and retried. |
+| Overwrites a newer file with an older restore | A restore of `library.json` writes only if the file is still missing; collections use their timestamp. |
+| Discards an unreadable local cache file | It moves the original unchanged to `quarantine/`, then starts an empty, writable entry. Server data refills on a successful launch. Unsynced changes in the unreadable file may be unavailable. If the move fails, that original path stays blocked and launch retries; other books can still save. |
+| Deletes quarantined files | They're kept for inspection. |
+| Writes another device's stats or device file | Writes are restricted to this device's ID. Reusing the same ID for two installations breaks that separation; conflicts still re-read and merge stats or compare heartbeat time. |
+| Changes or deletes an earlier key's files when relinking | Relinking only copies forward. |
+| Requires a guessed match to recover a changed book | Candidate ranking and conservative data checks let the App require confirmation whenever a match is uncertain. Automatic selection remains an App responsibility. |
+| Deletes marker tombstones | A device that was offline for a long time could otherwise bring back a marker you removed. The cost is at most one small file per book. |
+| Stores credentials in the sync folder | The app password goes through iCloud Keychain. The setup QR code never includes credentials. |
+| Modifies book contents to store reading state | The engine writes JSON state in the sync folder, so reading does not change the book's bytes or key. |
+
+### Local quarantine
+
+Quarantine preserves unreadable progress, marker, metadata, stats, identity, link
+and shared cache files. It uses one move, without decoding or re-encoding the
+original. Archives live at `quarantine/<kind>/<key>.<UTC timestamp>.json`; shared
+state uses `quarantine/root/shared.<UTC timestamp>.json`. A timestamp collision
+advances one millisecond rather than replacing an archive.
+
+The affected entry starts empty with its server change tracking cleared. Launch
+refills it without erasing fresh local saves; stats recovery merges new pending
+sessions. Identities recover from server envelopes or App registration. A failed
+move blocks the original path until launch can reload or quarantine it. `scope.json`
+is separate: invalid scope still prevents initialization.
+
+Diagnostics survive restarts because `unreadableLocalFiles()` lists quarantine
+archives. They remain listed after recovery. The engine treats the affected book
+as having possible data until its relevant launch scan succeeds, preventing the
+App from treating it as safely empty. A failed link copy affects that link;
+reconciliation retries on launch. Invalid remote links keep their cached value
+and are read again next launch without advancing change tracking.
+
+## 10. Versions and app updates
+
+- Versioned files carry `schemaVersion`, a number identifying the JSON format the writer understands.
+- From the first TestFlight build on, any new field or new value (a new font, say) in a synced file means a new schema version. Before that, no app version has shipped, so additive fields keep version 1.
+- An older engine can read compatible fields from a newer file. If the payload cannot decode, the read fails and preserves local data. The upload guard reads the version header first, even if the rest cannot decode.
+- An older engine refuses to replace a newer format with the error "Update Liliree to keep syncing settings." The change stays queued until the remote format is supported. Updating the app is the normal way to resolve this.
+- Local saves still work in the older app; only uploads wait.
+- Device files (`devices/<deviceID>.json`) have no schema version. They hold display identity and last-seen time, not reading state. The error text above is the current Core message for all versioned sync data; the App still needs to display it.
+
+---
+
+## 11. Known limitations
+
+| Limitation | Impact | How likely |
+|---|---|---|
+| Collections, library folders and settings are whole files | Concurrent offline edits keep the newest whole value, losing the other list or preference changes. Settings use save time, not last flush time | Requires overlapping edits; frequency is not measured |
+| Device clocks set wrong | A device with a clock far behind can lose last-write-wins it should win | Low: iOS sets the clock automatically |
+| Providers returning no usable etag | Existing files can race and overwrite concurrent edits; paths are recorded locally | A fallback for provider integration; no frequency measured on live Nextcloud |
+| Relinking can't be undone | A wrong link keeps copying newer old-key state forward. Saving the right position corrects that value, but does not remove the link | Depends on App confirmation and user choice; frequency is not measured |
+| Quarantined files are never cleaned up | Archives consume disk space. After engine recreation, their history triggers refill tracking again, including extra stats/identity recovery reads | Requires an unreadable local file; frequency is not measured |
+| Changed modified-date tracking format in #36 | Files tracked by modified date are read once because the old ISO date fingerprint differs from the new numeric one. Unchanged etags still match | Once when migrating those caches; not every file or every update |
+
+---
+
+## 12. FAQ
+
+**Why are removed stop markers never deleted from the sync folder?**
+Removing a marker writes a small "removed" record (a tombstone) with the time of removal. A device that was offline and still has the old marker sees the removal is newer and drops its copy. If tombstones were deleted after a while, a device that came back later could push the old marker again. Data safety comes first, so tombstones stay. The cost is at most one small file per book.
+
+**What happens if a sync file disappears from the server?**
+Liliree never erases data on your device because a file is missing. It keeps the local copy and writes the library folder list and collections back on the next sync. Settings come back the next time you change them on a device with typography sync on. For library restoration, an existing server file is adopted even if it is older. Collections keep their original list timestamp, so a newer server list wins.
+
+**What happens when a book's file changes?**
+See section 7 for candidate ranking, the App's confirmation rules and durable copy-forward links. Nothing is deleted.
+
+**What happens if a file on my device gets corrupted?**
+The engine moves it unchanged to local `quarantine/` and refills from the server on a successful launch. Changes never uploaded may be unavailable. If the move fails, saves to that path wait; other books keep working. See section 9.
+
+**What happens on a new device?**
+After you sign in and pick the same sync folder, a successful first launch restores: positions, markers, metadata, links, collections, the library folder list, and cached settings for the App to apply if typography sync is on. Stats are fetched on demand, and book files download separately. This requires the App integration described at the start of this document.
+
+**What happens if I change the sync folder?**
+Integration must create a new engine with a separate local store for the new folder. The engine does not migrate, copy or delete data between folders. Other devices keep using their chosen folder until you change them too. The Settings control is not connected yet.
+
+**Can I edit the JSON files by hand?**
+The files are plain text, but later sync can overwrite manual edits. Keep the expected structure, book/device IDs and timestamps. Do not lower `schemaVersion` to bypass protection. A bad remote file preserves local data; most read failures are reported, while invalid remote links are skipped and retried. Use the App's save operations for ordinary changes.
+
+**How much data does sync use?**
+An unchanged launch with usable change tags makes six listings and normally no file reads or writes within the heartbeat window. An upload first reads the existing file, then writes if needed. Actual bytes depend on your library and locators; stats files grow as sessions accumulate and are read in full on demand. Re-link checks and quarantine recovery can add requests. See the measured call counts below.
+
+---
+
+## 13. Request counts
+
+Measured in `launchCountsIncludeHeartbeatAndSharedFiles`, with three progress
+books, one marker, one metadata override, all three root JSON files, one link and
+no device entries before the first launch:
+
+| Launch | Folder listings | File reads | File writes |
+|---|---:|---:|---:|
+| First | 6 | 10 | 1 |
+| Unchanged second, within 24 hours | 6 | 0 | 0 |
+
+The ten reads are three progress, three root, one marker, one metadata, one link
+and one versioned heartbeat read (a missing file counts as a read). The write is
+this device's heartbeat. The six listings cover the root, progress, devices,
+markers, metadata and links. These are `CloudFileService` calls, not exact HTTP
+request counts: authentication and folder checks can add transport requests.
+Missing change tags require repeated reads. A normal book open adds one progress
+read. Stats reads, re-link emptiness checks and quarantine recovery are extra.
+
+## Appendix: Rule → test name
+
+Names below refer to tests in [SyncEngineTests](../Packages/SyncEngine/Tests/SyncEngineTests)
+unless prefixed with `CoreTests` or `CloudClientTests`. “No direct test” identifies
+a gap; related tests do not substitute for it. The lifecycle and prompt rules are
+App integration requirements, rather than implemented screens.
+
+| Rule | Test name |
+|---|---|
+| Page-turn save persists and queues without network | `EngineTests.saveFlushRestoresOnAnotherDevice`; `EngineTests.durableQueueAndOfflineRetry` |
+| Launch lists progress, reads changes, and persists fingerprints across restart | `EngineTests.launchFingerprintsSurviveRestartAndReadOnlyChanges` |
+| Etags take priority; modified dates are fallback; absent validators force reads | `EngineTests.modifiedDateFallbackAndMissingValidators`; `LaunchStateTests.emptyEtagsDoNotSkipSharedReads`; `LaunchStateTests.fallbackFingerprintKeepsSubmillisecondPrecision` |
+| Launch restores absent local positions but preserves existing positions | `EngineTests.saveFlushRestoresOnAnotherDevice`; `EngineTests.lastWriteWinsBothDirectionsAndPreservesLocalForPrompt` |
+| Root, device, marker, metadata and link reads track changes | `LaunchStateTests.sharedFingerprintsReadChangesAndPersistAfterUploads`; `SharedStateTests.launchCountsIncludeHeartbeatAndSharedFiles` |
+| A partial network failure can retain earlier successful launch reads | No direct test of partial successful launch followed by offline failure |
+| Heartbeat writes only its own file and throttles across restart until over 24 hours or a name change | `LaunchStateTests.concurrentLaunchesWriteIndependentDeviceFiles`; `LaunchStateTests.heartbeatThrottlesAcrossRestartAndRefreshesName` |
+| Failed heartbeat persists and retries on launch or flush; newer server heartbeat wins | `SafetyTests.heartbeatConflictRetainsDurableQueueForFlushAndProtectsNewerDevice` |
+| Book open makes a fresh progress read and prompts only for newer, further-ahead, other-device progress; declining is not persisted | `EngineTests.openRules` |
+| Missing local position restores on open without a prompt; absent remote file preserves local position | `EngineTests.openRestoresOrHandlesMissingFile` |
+| Legacy progress without a device ID can prompt | `EngineTests.openRules` |
+| Accepting a prompt saves with a new timestamp and local device attribution | No production App test; `CoreTests.Phase2MockTests.previewsSyncedSettingsLibraryAndRemoteResume` covers the mock contract |
+| App calls launch/open/page-turn/flush operations at the stated moments and provides background execution | No production lifecycle/background-task test |
+| Concurrent flushes await the same upload | `EngineTests.serverFailureRetainsQueueAndConcurrentFlushesCoalesce` |
+| Two-second window begins at the first flush; repeated calls do not reset it | No direct timing-boundary test; coalescing test above is related |
+| Flush processes progress before heartbeat, library, settings, collections, markers, metadata, stats and links | No direct upload-order test |
+| New saves during upload are not cleared by an older uploaded revision | `EngineTests.saveDuringUploadStaysQueued`; `SharedStateTests.sessionAppendedDuringUploadIsNotLost`; `LaunchStateTests.saveAndFlushDuringLaunchReadCannotRestoreOldSettings` |
+| Offline pulls return normally and preserve cached state; offline flush leaves durable work for retry | `EngineTests.offlinePullsPreserveLocalAndCachedRemote`; `EngineTests.durableQueueAndOfflineRetry`; `SharedStateTests.metadataLastWriteWinsAndSharedQueueSurvivesOfflineRestart` |
+| Non-offline failures retain work and report errors | `EngineTests.serverFailureRetainsQueueAndConcurrentFlushesCoalesce` |
+| Independent pending items continue after another upload fails | No direct mixed-success upload test |
+| Conditional writes re-read and decide after creation or existing-file races | `SafetyTests.progressRaceRereadsAndKeepsNewerPosition`; `SafetyTests.sharedRaceAdoptsNewerWinner`; `SafetyTests.perBookRaceKeepsNewerValue`; `RelinkingTests.racingLinksMergeAsSetUnion` |
+| Three failed conditional attempts retain work; unsupported conditions never fall back | `SafetyTests.threeConflictsRetainDurableQueueAndUnsupportedNeverWrites` (progress; no per-file matrix) |
+| Missing etag on an existing file allows an unprotected write, recorded durably | `SafetyTests.missingEtagsAreRecordedAndNoWriteEtagClearsFingerprint` |
+| Nextcloud sends exact conditional headers and handles precondition failures | `CloudClientTests.ifMatchSendsQuotedETagAndReturnsNewETag`; `CloudClientTests.preconditionFailureKeepsFolderCache`; live server verification outstanding |
+| Successful upload etags avoid redundant launch reads | `SafetyTests.returnedEtagsAvoidReadsAfterRestart` |
+| Progress uses timestamp last-write-wins; ties keep server, local position remains available | `EngineTests.lastWriteWinsBothDirectionsAndPreservesLocalForPrompt`; `EngineTests.equalTimestampDoesNotOverwrite` |
+| Newer position behind local produces no resume prompt | `EngineTests.openRules` |
+| Marker removal beats an offline older marker; a newer marker can replace the tombstone | `SharedStateTests.markerTombstoneBeatsOfflineMarkerAndNewMarkerCanWin` |
+| Marker removal advances beyond known state; tombstone remains durable | `SharedStateTests.markerTombstoneBeatsOfflineMarkerAndNewMarkerCanWin`; no direct one-millisecond boundary test |
+| Metadata uses its edit timestamp and survives an offline restart | `SharedStateTests.metadataLastWriteWinsAndSharedQueueSurvivesOfflineRestart` |
+| Equal marker/metadata timestamps keep server | No direct equal-timestamp test for these two file types |
+| Collections replace the whole list; deletion/removal advances list time independently of member dates | `SharedStateTests.collectionsReplaceWholeListWithNewestTimestampAndSyncDeletion`; `SharedStateTests.collectionDeletionAndBookRemovalUseSaveTime`; `SharedStateTests.rapidCollectionSavesAdvancePersistedMilliseconds` |
+| Pending collections resolve on flush rather than being replaced on launch | `LaunchStateTests.unusableSharedValidatorsAlwaysReadAndPendingSavesSurvive` |
+| Library/settings saves advance at least one persisted millisecond; undated files sort oldest | `SafetyTests.savesAdvanceLibraryAndSettingsByAtLeastMillisecond`; `SafetyTests.settingsLaunchUsesNilOldestTimestamps`; `CoreTests.SyncSafetyTests.timestampsRoundTripAndMissingDatesSortOldest` |
+| Library, settings and collections ties keep server | `SafetyTests.equalPersistedSaveTimestampsKeepServer` |
+| Settings use save time rather than upload order and only explicit saves queue writes | `SafetyTests.sharedRaceAdoptsNewerWinner`; `SharedStateTests.settingsWriteOnlyOnSaveRegardlessOfTypographyToggle` |
+| Typography gating belongs to the App; engine does not enforce the toggle | `SharedStateTests.settingsWriteOnlyOnSaveRegardlessOfTypographyToggle`; no production App gating test |
+| Stats combine sessions from all devices; only own-device appends and writes are allowed | `SharedStateTests.statsSumDevicesAndAppendOnlyOwnFileAcrossRestart` |
+| Exact duplicate sessions count once at persisted millisecond precision, including retries | `SharedStateTests.fractionalSessionDatesRemainIdempotent`; `SafetyTests.sameDeviceStatsRaceMergesBothEnginesSessions` |
+| Stats normally read on demand, return offline cache and retain missing-file history | `SharedStateTests.launchCountsIncludeHeartbeatAndSharedFiles`; `SharedStateTests.missingStatsAndOfflineCache`; `MissingFilesTests.missingOrUnreadableStatsKeepCachedSessions` |
+| Equal heartbeat timestamps choose local heartbeat | No direct tie test |
+| Device files supersede older legacy library entries; caller cannot rewrite other devices | `LaunchStateTests.legacyDevicesSurviveFolderSavesAndNewerDeviceFilesWin`; `SharedStateTests.libraryUpsertsOnlyThisDeviceAndKeepsFoldersOnLaunch` |
+| Queue survives process recreation, including markers, metadata, stats, collections and re-link intent | `EngineTests.durableQueueAndOfflineRetry`; `SharedStateTests.metadataLastWriteWinsAndSharedQueueSurvivesOfflineRestart`; `SharedStateTests.statsSumDevicesAndAppendOnlyOwnFileAcrossRestart`; `RelinkRecoveryTests.relinkInterruptedAfterLinkCompletesAtInit` |
+| Offline reading still requires an already downloaded book | No SyncEngine test; book availability belongs to LibraryUI/ReaderUI |
+| Identical book bytes give identical keys; changed bytes determine a new identity | `CoreTests.BookKeyTests.hashesKnownValue`; `CoreTests.BookKeyTests.fileHashMatchesDataHash` |
+| Registered identities persist and populate all per-book uploads; cached envelopes supply remote identities | `RelinkingTests.registeredIdentityPersistsAndFillsEveryWrittenBookEnvelope`; `RelinkingTests.candidatesUseRemoteIdentitiesRankAndSortByLatestProgress` |
+| Re-link candidates rank file ID, EPUB identifier, then file name | `RelinkingTests.candidatesUseRemoteIdentitiesRankAndSortByLatestProgress` |
+| Only a unique strongest file ID/EPUB match into verified empty state should auto-link; otherwise ask | No production App selection/prompt test; `CoreTests.SyncSafetyTests.ambiguousRelinkPreviewOffersTwoEPUBMatchesWithFileNames` covers mock candidates |
+| All data kinds count toward occupied state; identity alone does not; incomplete scans stay conservative | `RelinkingTests.hasDataForEveryKindLocallyAndOnServer`; `RelinkingTests.emptyRegisteredKeyIsEmptyAfterCompleteLaunchAndUnknownIsConservative` |
+| Unknown stats checked by listings only, cached per launch, including linked keys; errors count as data | `RelinkRecoveryTests.hasSyncedDataListsUnknownStatsOnDemand`; `RelinkRecoveryTests.hasSyncedDataListsEachLinkedStatsFolderOnce`; `RelinkRecoveryTests.hasSyncedDataOfflineStaysTrue` |
+| Re-link records intent before copying and completes after interruption at init | `RelinkRecoveryTests.relinkInterruptedAfterLinkCompletesAtInit`; `RelinkRecoveryTests.relinkInterruptedAfterProgressCompletesMarkerAndMetadata` |
+| Copy-forward preserves timestamps, originals, newer destination state and marker removals | `RelinkingTests.relinkCopiesForwardPreservesOriginalAndSessionsReachBothDevices`; `RelinkingTests.newerDestinationAndRemovalWinAndLinksHandleCycles`; `RelinkRecoveryTests.reconcileIsIdempotentAndNeverOverwritesNewer` |
+| Equal re-link timestamps keep destination | No direct equal-timestamp/different-value test |
+| Remote links reconcile on launch; continuing links copy later source changes | `RelinkRecoveryTests.linkLearnedFromOtherDeviceReconcilesOnLaunch` |
+| Links merge as a set; transitive chains and cycles terminate; repeated re-link is a no-op | `RelinkingTests.racingLinksMergeAsSetUnion`; `RelinkRecoveryTests.reconciliationSettlesTransitiveLinksAtInit`; `RelinkingTests.newerDestinationAndRemovalWinAndLinksHandleCycles`; `RelinkingTests.relinkCopiesForwardPreservesOriginalAndSessionsReachBothDevices` |
+| Linked sessions combine without copying or writing foreign device stats | `RelinkingTests.relinkCopiesForwardPreservesOriginalAndSessionsReachBothDevices` |
+| Import preview/newer-local check is rechecked at apply; explicit confirmation allows overwrite | `EngineTests.approvedImportUsesCachedRemoteTimestampAndWins`; `CoreTests.Phase2MockTests.importRechecksLocalProgressAfterPreviewAndReportsFailures` (mock preview) |
+| Import stamps beyond local/cached server time with applying device ID and source name | `EngineTests.approvedImportUsesCachedRemoteTimestampAndWins`; `CoreTests.SyncModelTests.progressForApplyUsesSourceNameAndDeviceID` |
+| Percent-only import stores unresolved total progression | `CoreTests.Phase2MockTests.confirmedOverwriteWinsAndResolvesPercentOnlyOnOpen`; actual ReaderUI resolution has no integration test |
+| Imported progress queues through ordinary sync and can prompt on another device | `EngineTests.approvedImportUsesCachedRemoteTimestampAndWins` covers upload; `CoreTests.Phase2MockTests.importedProgressPromptsOnOtherDevice` covers mock recipient; no two-production-engine import test |
+| Local saves remain writable with future remote schema; uploads guard the header even if payload cannot decode | `EngineTests.futureSchemaReadsAllowsLocalAndRefusesQueuedWrites`; `EngineTests.futureSchemaGuardWorksEvenWithUnreadablePayload`; `SharedStateTests.futureSchemaSavesLocallyThenUploadsAfterRecovery` |
+| Library/settings compatible fields remain readable and future-schema writes are refused | `SharedStateTests.newerLibraryAndSettingsReadCompatibleFieldsAndRefuseUploads`; `SharedStateTests.newerSchemaRefusesSharedUploads` |
+| Future-schema protection covers links too | No direct future-schema links test |
+| Missing library/collections are restored without refreshing timestamps; settings need explicit save | `MissingFilesTests.missingLibraryFileKeepsLocalFoldersAndRestoresRemote`; `MissingFilesTests.missingCollectionsFileKeepsLocalListAndRestoresRemote`; `MissingFilesTests.missingSettingsFileKeepsLocalSettingsWithoutUpload` |
+| Missing per-book files preserve data; missing device entries may leave display cache and own heartbeat returns next launch | `MissingFilesTests.missingPerBookFilesKeepLocalMarkersMetadataAndProgress`; `MissingFilesTests.missingOwnDeviceFileIsRestoredOnNextLaunch` |
+| Unreadable remote roots and stats preserve local values rather than acting as deletions | `MissingFilesTests.unreadableRootFilesPreserveLocalData`; `MissingFilesTests.missingOrUnreadableStatsKeepCachedSessions` |
+| Library restore adopts an existing file and uses create-only protection if absent; restore flag survives restart | `LibraryRestoreTests.libraryRestoreDoesNotOverwriteNewerRemote`; `LibraryRestoreTests.libraryRestoreFlagSurvivesRestart`; `SafetyTests.restoreRaceUsesIfAbsentAndAdoptsAppearedFile` |
+| Quarantine preserves original bytes and permits fresh saves | `QuarantineTests.corruptProgressFileIsQuarantinedAndSavesContinue`; `QuarantineTests.corruptStatsFileIsQuarantinedAndAppendContinues`; `LocalFileSafetyTests.unreadablePerBookFilesDoNotBlockInit` |
+| Quarantine never replaces an archive on timestamp collision | No direct timestamp-collision test |
+| Quarantine move failure blocks only the original path and retries on launch | `QuarantineTests.quarantineMoveFailureFallsBackToBlockingThatFileOnly` |
+| Quarantine history survives restart and remains listed after successful recovery | `QuarantineTests.unreadableLocalFilesSurvivesRestart`; `QuarantineTests.quarantinedEmptyBookBecomesKnownEmptyAfterLaunch` |
+| Recreating an engine rebuilds refill tracking from quarantine history | No direct request-count test after recovery followed by recreation |
+| Quarantined stats merge fresh pending sessions; identities recover from envelopes; shared state refills | `QuarantineTests.corruptStatsFileIsQuarantinedAndAppendContinues`; `QuarantineTests.quarantinedIdentityRefillsFromRemoteEnvelope`; `QuarantineTests.corruptSharedJSONIsQuarantinedAndRefilledOnLaunch` |
+| Quarantine keeps a book uncertain until successful recovery | `QuarantineTests.corruptMarkerFileIsQuarantinedAndHasSyncedDataStaysTrue`; `QuarantineTests.quarantinedEmptyBookBecomesKnownEmptyAfterLaunch` |
+| Offline launch still reconciles cached links | No direct offline cached-link reconciliation test |
+| Link failures are isolated, retried, and explicit re-link throws if its intent cannot persist | `LocalFileSafetyTests.failedCopyWriteSkipsLinkAndRetriesNextLaunch`; `LocalFileSafetyTests.relinkStillThrowsWhenItsOwnLinkCannotBeSaved` |
+| Invalid remote links keep cache and retry without advancing fingerprints | `LocalFileSafetyTests.invalidRemoteLinkFileIsSkippedAndRereadNextLaunch` |
+| Scope mismatches refuse local-store reuse | `EngineTests.customScopeAndUnsafeKeys`; no direct corrupt-scope-file test |
+| Tombstones and quarantine archives are never automatically deleted | Tests above verify retained files across operations/restarts; no long-term retention test |
+| Credentials use synchronizable Keychain storage; setup handoff excludes passwords | `CloudClientTests.keychainWritesUseSynchronizableItems`; `CoreTests.SyncModelTests.setupPayloadOnlyEncodesHandoffFields` |
+| Sync writes remain JSON inside configured folder; book bytes are never edited | `CloudClientTests.rejectsInvalidPathsAndLimitsMutationsToSyncJSON`; `CloudClientTests.syncJSONRejectsPathsOutsideConfiguredFolder`; no explicit book-integrity sync test |
