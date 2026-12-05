@@ -1,6 +1,7 @@
 import Core
 import CoreMocks
 import Foundation
+import SyncEngine
 import Testing
 @testable import LibraryUI
 
@@ -11,11 +12,13 @@ actor RecordingSync: ProgressSyncService {
     private(set) var registered: [BookIdentity] = []
     var hasDataFails = false
     var candidatesFail = false
+    var relinkFails = false
 
     init(_ inner: MockProgressSyncService) { self.inner = inner }
 
     func failHasData() { hasDataFails = true }
     func failCandidates(_ fail: Bool) { candidatesFail = fail }
+    func failRelink(_ fail: Bool) { relinkFails = fail }
 
     func register(_ identities: [BookIdentity]) async throws {
         registered += identities
@@ -30,6 +33,7 @@ actor RecordingSync: ProgressSyncService {
         return try await inner.hasSyncedData(for: bookKey)
     }
     func relink(_ newKey: BookKey, continuing previousKey: BookKey) async throws {
+        if relinkFails { throw CloudError.server(statusCode: 500) }
         relinks.append((newKey, previousKey))
         try await inner.relink(newKey, continuing: previousKey)
     }
@@ -54,18 +58,44 @@ actor RecordingSync: ProgressSyncService {
     func save(_ collections: [BookCollection]) async throws { try await inner.save(collections) }
 }
 
+/// What the coordinator asks the app: is the sync cache current, and where are pending keys kept.
+@MainActor
+final class RelinkEnvironment {
+    var cacheIsCurrent = true
+    var file: URL?
+    init(file: URL) { self.file = file }
+}
+
 @MainActor
 @Suite struct RelinkTests {
-    let file = URL.temporaryDirectory.appending(path: "RelinkTests-\(UUID().uuidString)/relink-pending.json")
+    let folder = URL.temporaryDirectory.appending(path: "RelinkTests-\(UUID().uuidString)")
+    var file: URL { folder.appending(path: "account-folder/relink-pending.json") }
+    let environment: RelinkEnvironment
+
+    init() {
+        environment = RelinkEnvironment(file: URL.temporaryDirectory.appending(path: "unused"))
+        environment.file = file
+    }
     /// The first sample book, as the Core previews know it.
     let book = SampleBooks.downloaded[0]
     var key: BookKey { book.key! }
     let earlierEPUB = BookKey(rawValue: "previous-epub")
     let earlierName = BookKey(rawValue: "previous-name")
 
-    func make(_ inner: MockProgressSyncService) -> (RelinkCoordinator, RecordingSync) {
+    func make(_ inner: MockProgressSyncService, legacyFile: URL? = nil) -> (RelinkCoordinator, RecordingSync) {
         let sync = RecordingSync(inner)
-        return (RelinkCoordinator(sync: sync, file: file), sync)
+        let environment = environment
+        let relink = RelinkCoordinator(
+            sync: sync,
+            cacheIsCurrent: { _ in environment.cacheIsCurrent },
+            pendingFile: { _ in environment.file },
+            legacyFile: legacyFile
+        )
+        return (relink, sync)
+    }
+
+    func pendingKeys(_ url: URL? = nil) -> Set<String> {
+        (try? Data(contentsOf: url ?? file)).flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) } ?? []
     }
 
     /// A new key, then opening the book.
@@ -206,6 +236,171 @@ actor RecordingSync: ProgressSyncService {
                                                   fileName: "A Small Sample Book.epub"))
     }
 
+    // MARK: Before the launch pull
+
+    @Test func noMatchesBeforeTheLaunchPullStaysPending() async throws {
+        environment.cacheIsCurrent = false
+        let (relink, sync) = make(MockProgressSyncService())
+        // Opens without asking, but the key isn't settled.
+        #expect(await newKeyThenOpen(relink))
+        #expect(relink.question == nil)
+        #expect(pendingKeys() == [key.rawValue])
+        #expect(await sync.relinks.isEmpty)
+        // Once the cache is current, no matches settles.
+        environment.cacheIsCurrent = true
+        await relink.recheckPending(in: [book])
+        #expect(pendingKeys().isEmpty)
+    }
+
+    /// The launch pull brings an earlier copy with a position.
+    func pullBringsAnEarlierCopy(into inner: MockProgressSyncService) async throws {
+        try await inner.register([BookIdentity(key: earlierEPUB, epubIdentifier: book.epubIdentifier, fileName: "Earlier edition.epub")])
+        try await inner.save(ReadingProgress(bookKey: earlierEPUB, locator: .init(totalProgression: 0.42), percent: 0.42,
+                                             updatedAt: .now, deviceName: "iPad"))
+    }
+
+    @Test func pendingKeyIsRecheckedAfterThePullAndAutoContinuesWhenStillEmpty() async throws {
+        environment.cacheIsCurrent = false
+        let inner = MockProgressSyncService()
+        let (relink, sync) = make(inner)
+        #expect(await newKeyThenOpen(relink))
+        try await pullBringsAnEarlierCopy(into: inner)
+        environment.cacheIsCurrent = true
+
+        await relink.recheckPending(in: [book])
+        #expect(await sync.relinks.map(\.previous) == [earlierEPUB])
+        #expect(try await sync.progress(for: key)?.percent == 0.42)
+        #expect(pendingKeys().isEmpty)
+        #expect(await relink.prepareToOpen(book))
+    }
+
+    @Test func readingBeforeThePullFinishesMakesTheNextOpenAsk() async throws {
+        environment.cacheIsCurrent = false
+        let inner = MockProgressSyncService()
+        let (relink, sync) = make(inner)
+        #expect(await newKeyThenOpen(relink))
+        // The reader opened fresh and saved a page turn.
+        try await sync.save(ReadingProgress(bookKey: key, locator: .init(totalProgression: 0.05), percent: 0.05,
+                                            updatedAt: .now, deviceName: "iPhone"))
+        try await pullBringsAnEarlierCopy(into: inner)
+        environment.cacheIsCurrent = true
+
+        await relink.recheckPending(in: [book])
+        // Never automatic now: the new key has data. The next open asks.
+        #expect(await sync.relinks.isEmpty)
+        #expect(pendingKeys() == [key.rawValue])
+        #expect(await relink.prepareToOpen(book) == false)
+        #expect(relink.question?.candidates.map(\.previousKey) == [earlierEPUB])
+        // Choosing "Start Fresh" keeps where the reader is.
+        _ = await relink.answer(nil)
+        #expect(try await sync.progress(for: key)?.percent == 0.05)
+    }
+
+    @Test func pendingListIsPerAccountAndFolder() async throws {
+        let (relink, _) = make(.ambiguousRelinkPreview())
+        #expect(await newKeyThenOpen(relink) == false)
+        relink.dismiss()
+        // Another account or sync folder: this key isn't pending there.
+        let other = folder.appending(path: "other-folder/relink-pending.json")
+        environment.file = other
+        #expect(await relink.prepareToOpen(book))
+        #expect(pendingKeys(other).isEmpty)
+        // Back to the first: still asks.
+        environment.file = file
+        #expect(await relink.prepareToOpen(book) == false)
+    }
+
+    @Test func anEarlierSingleListMovesToTheFolderInUse() async throws {
+        let legacy = folder.appending(path: "Library/relink-pending.json")
+        try FileManager.default.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(Set([key.rawValue])).write(to: legacy)
+        let (relink, _) = make(.ambiguousRelinkPreview(), legacyFile: legacy)
+        #expect(await relink.prepareToOpen(book) == false)
+        #expect(pendingKeys() == [key.rawValue])
+        #expect(!FileManager.default.fileExists(atPath: legacy.path))
+    }
+
+    @Test func failedRelinkReenablesTheSheetWithAMessage() async throws {
+        let (relink, sync) = make(.ambiguousRelinkPreview())
+        #expect(await newKeyThenOpen(relink) == false)
+        await sync.failRelink(true)
+        let candidate = try #require(relink.question?.candidates.first)
+        #expect(await relink.answer(candidate) == nil)
+        #expect(relink.question != nil)
+        #expect(relink.isAnswering == false)
+        #expect(relink.message == "Couldn't continue from that copy. Try again, or start fresh.")
+        #expect(pendingKeys() == [key.rawValue])
+        // Trying again works.
+        await sync.failRelink(false)
+        #expect(await relink.answer(candidate)?.id == book.id)
+        #expect(relink.message == nil)
+    }
+
+    // MARK: With SyncController
+
+    @Test func offlinePullDoesNotSettleNoMatches() async throws {
+        let cloud = MockCloudFileService(includeSampleLibrary: false)
+        await cloud.setFailure(.offline)
+        let controller = makeController(cloud: cloud)
+        await controller.setAccount(relinkAccount, books: [])
+        await controller.launchPull?.value
+        #expect(controller.accountPulls == 1)
+        #expect(!controller.isCacheCurrent)
+        let relink = RelinkCoordinator(
+            sync: controller.service,
+            cacheIsCurrent: { await controller.waitForCurrentCache(timeout: $0) },
+            pendingFile: { await controller.relinkPendingFile(timeout: $0) }
+        )
+        #expect(await newKeyThenOpen(relink))
+        let pendingFile = try #require(await controller.relinkPendingFile(timeout: .zero))
+        #expect(pendingFile == SyncDirectory(root: folder).relinkPendingFile(account: relinkAccount, folderPath: "/.liliree"))
+        #expect(pendingKeys(pendingFile) == [key.rawValue])
+    }
+
+    @Test func onlinePullMakesTheCacheCurrent() async throws {
+        let controller = makeController(cloud: MockCloudFileService(includeSampleLibrary: false))
+        await controller.setAccount(relinkAccount, books: [])
+        await controller.launchPull?.value
+        #expect(controller.isCacheCurrent)
+        #expect(await controller.waitForCurrentCache(timeout: .zero))
+    }
+
+    @Test func signedOutNoMatchesSettles() async throws {
+        let controller = makeController(cloud: MockCloudFileService(includeSampleLibrary: false))
+        await controller.setAccount(nil, books: [])
+        #expect(controller.isCacheCurrent)
+        let relink = RelinkCoordinator(
+            sync: controller.service,
+            cacheIsCurrent: { await controller.waitForCurrentCache(timeout: $0) },
+            pendingFile: { await controller.relinkPendingFile(timeout: $0) }
+        )
+        #expect(await newKeyThenOpen(relink))
+        let pendingFile = try #require(await controller.relinkPendingFile(timeout: .zero))
+        #expect(pendingFile.lastPathComponent.hasSuffix(".relink-pending.json"))
+        #expect(pendingKeys(pendingFile).isEmpty)
+    }
+
+    @Test func aFallbackEngineIsNotACurrentCache() async throws {
+        struct Broken: Error {}
+        let controller = makeController(cloud: MockCloudFileService(includeSampleLibrary: false), storage: { _, _ in throw Broken() })
+        await controller.setAccount(relinkAccount, books: [])
+        #expect(!controller.isCacheCurrent)
+    }
+
+    func makeController(cloud: MockCloudFileService, storage: SyncStorageFactory? = nil) -> SyncController {
+        SyncController(
+            deviceStore: InMemoryDeviceIDStore(id: "0F8B1C4E-2D7A-4E59-9B3C-6A1D2E3F4A5B"),
+            deviceName: "iPhone",
+            protectedDataAvailable: { true },
+            directory: SyncDirectory(root: folder),
+            makeEngine: { storage, configuration, device, directory in
+                try SyncEngine(storage: storage, configuration: configuration, device: device, localDirectory: directory)
+            },
+            storage: storage ?? { _, _ in cloud },
+            background: QuietBackground()
+        )
+    }
+
     // MARK: Library hook
 
     @Test func aDownloadReportsItsNewKeyOnce() async throws {
@@ -234,4 +429,12 @@ actor RecordingSync: ProgressSyncService {
         let imported = try await store.importFile(at: SampleBooks.epubURL)
         #expect(reported.map(\.key) == [imported.key])
     }
+}
+
+private let relinkAccount = CloudAccount(provider: .nextcloud, serverURL: URL(string: "https://cloud.example.com")!, loginName: "reader")
+
+@MainActor
+private final class QuietBackground: BackgroundExecution {
+    func begin(_ name: String, expiration: @escaping @MainActor () -> Void) -> Int { 1 }
+    func end(_ id: Int) {}
 }

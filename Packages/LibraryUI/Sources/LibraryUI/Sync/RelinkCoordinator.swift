@@ -11,10 +11,15 @@ import Observation
 ///   with one row per match and "Start Fresh". A book with no matches is never asked about.
 /// - Errors count as "has data": ask, never continue automatically.
 ///
+/// Matches come from the engine's cache. **"No matches" is final only when that cache is
+/// current** (the account engine finished a launch pull online this session; the signed-out
+/// engine's local data is always final). Until then the key stays pending: opening waits a
+/// little for the pull, then opens without asking, and pending keys are checked again after
+/// the next pull. If the user read meanwhile, the new key has data, so the next open asks.
+///
 /// The question appears when the book is opened, before it opens: the reader can't open at,
-/// or save, a position for the new key until it's answered. A save would make the new key look
-/// like it has data and change the outcome. Unanswered checks are kept on this device, so the
-/// question comes back at the next open.
+/// or save, a position for the new key until it's answered. Pending keys are kept per account
+/// and sync folder, so a key is never checked against another account's data.
 @MainActor
 @Observable
 public final class RelinkCoordinator {
@@ -30,27 +35,48 @@ public final class RelinkCoordinator {
     }
 
     enum Outcome: Equatable {
-        /// Nothing to ask: continued automatically, or no matches.
+        /// Nothing more to do: continued automatically, or no matches in a current cache.
         case settled
         case ask([RelinkCandidate])
         /// The matches couldn't be looked up.
         case couldNotCheck
+        /// No matches yet, but the cache isn't current: check again later.
+        case notYet
     }
 
     /// The open question, if a book being opened needs an answer.
     public var question: Question?
+    /// Why the last answer didn't go through, shown in the question.
+    public private(set) var message: String?
+    /// An answer is being applied; the question's buttons wait.
+    public private(set) var isAnswering = false
+
+    /// How long opening waits for the launch pull (and for an engine), like `pullOnOpen`.
+    public static let openTimeout: Duration = .seconds(3)
 
     @ObservationIgnored private let sync: any ProgressSyncService
-    @ObservationIgnored private let file: URL
-    /// New keys still waiting for a check or an answer.
-    @ObservationIgnored private var pending: Set<String>
+    @ObservationIgnored private let cacheIsCurrent: @MainActor (Duration) async -> Bool
+    @ObservationIgnored private let pendingFile: @MainActor (Duration) async -> URL?
+    @ObservationIgnored private let legacyFile: URL?
     @ObservationIgnored private var checks: [String: Task<Outcome, Never>] = [:]
+    /// New keys being filed and first checked. Opening waits for these, so it can't miss a key.
+    @ObservationIgnored private var arrivals: [String: Task<Void, Never>] = [:]
 
-    /// - Parameter file: Where unanswered checks are kept on this device.
-    public init(sync: any ProgressSyncService, file: URL) {
+    /// - Parameters:
+    ///   - cacheIsCurrent: Waits up to the given time for the sync cache to be current; `false` if it isn't.
+    ///   - pendingFile: Where pending keys are kept for the current account and sync folder (or
+    ///     signed out). Waits up to the given time for an engine; `nil` if none runs.
+    ///   - legacyFile: A single list from an earlier build, moved into the first list used.
+    public init(
+        sync: any ProgressSyncService,
+        cacheIsCurrent: @escaping @MainActor (Duration) async -> Bool,
+        pendingFile: @escaping @MainActor (Duration) async -> URL?,
+        legacyFile: URL? = nil
+    ) {
         self.sync = sync
-        self.file = file
-        pending = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) } ?? []
+        self.cacheIsCurrent = cacheIsCurrent
+        self.pendingFile = pendingFile
+        self.legacyFile = legacyFile
     }
 
     // MARK: Identities
@@ -70,21 +96,33 @@ public final class RelinkCoordinator {
 
     // MARK: New keys
 
-    /// A book got a new key. It's registered and checked now; if it needs the user, the
+    /// A book got a new key. It's kept pending and checked now; if it needs the user, the
     /// question waits until the book is opened.
     public func keyComputed(for book: Book) {
         guard let key = book.key?.rawValue else { return }
-        pending.insert(key)
-        save()
-        _ = check(book)
+        arrivals[key] = Task { @MainActor in
+            defer { arrivals[key] = nil }
+            // Before the first unlock no engine runs yet: wait for one.
+            guard let file = await pendingFile(.seconds(3600)) else { return }
+            update(file) { $0.insert(key) }
+            _ = await check(book, file: file, current: await cacheIsCurrent(.zero)).value
+        }
     }
 
     /// Call before opening a book. `true`: open it now. `false`: `question` is set, and the
     /// book opens after `answer(_:)`.
     public func prepareToOpen(_ book: Book) async -> Bool {
-        guard let key = book.key?.rawValue, pending.contains(key) else { return true }
-        switch await check(book).value {
-        case .settled:
+        message = nil
+        guard let key = book.key?.rawValue else { return true }
+        // A new key being filed, or a check already running (from the download), finishes first.
+        if let arrival = arrivals[key] { await arrival.value }
+        guard let file = await pendingFile(Self.openTimeout) else { return true }
+        if let running = checks[key] { _ = await running.value }
+        guard pending(file).contains(key) else { return true }
+        let current = await cacheIsCurrent(Self.openTimeout)
+        switch await check(book, file: file, current: current).value {
+        case .settled, .notYet:
+            // Not yet: the pull hasn't finished. Open without asking; the key stays pending.
             return true
         case let .ask(candidates):
             question = Question(book: book, candidates: candidates)
@@ -95,19 +133,36 @@ public final class RelinkCoordinator {
         }
     }
 
+    /// After a launch pull: checks pending keys again, for the books in `books`. Keys now
+    /// without matches settle; a unique strong match into a still-empty key continues
+    /// automatically; anything else waits for the question at the next open.
+    public func recheckPending(in books: [Book]) async {
+        guard let file = await pendingFile(.zero) else { return }
+        let current = await cacheIsCurrent(.zero)
+        let keys = pending(file)
+        for book in books {
+            guard let key = book.key?.rawValue, keys.contains(key), checks[key] == nil else { continue }
+            _ = await check(book, file: file, current: current).value
+        }
+    }
+
     /// The user's answer. `nil` is "Start Fresh": nothing is called. A candidate continues it.
-    /// Returns the book to open, or `nil` if it can't open yet (the relink failed; the question
-    /// stays).
+    /// Returns the book to open, or `nil` if it can't open yet: the relink failed, `message`
+    /// says so, and the question stays.
     public func answer(_ candidate: RelinkCandidate?) async -> Book? {
         guard let question, let key = question.book.key else { return nil }
+        isAnswering = true
+        defer { isAnswering = false }
+        message = nil
         if let candidate {
             do {
                 try await sync.relink(key, continuing: candidate.previousKey)
             } catch {
+                message = String(localized: "Couldn't continue from that copy. Try again, or start fresh.", bundle: .module)
                 return nil
             }
         }
-        settle(key.rawValue)
+        if let file = await pendingFile(Self.openTimeout) { update(file) { $0.remove(key.rawValue) } }
         self.question = nil
         return question.book
     }
@@ -115,6 +170,8 @@ public final class RelinkCoordinator {
     /// "Try Again" after the matches couldn't be looked up.
     public func retry() async -> Bool {
         guard let book = question?.book else { return true }
+        isAnswering = true
+        defer { isAnswering = false }
         question = nil
         return await prepareToOpen(book)
     }
@@ -123,20 +180,21 @@ public final class RelinkCoordinator {
     /// back next time.
     public func dismiss() {
         question = nil
+        message = nil
     }
 
     // MARK: Checking
 
     /// One check per key at a time, so an automatic relink can't race a second check that
     /// would then see the copied data and ask.
-    private func check(_ book: Book) -> Task<Outcome, Never> {
+    private func check(_ book: Book, file: URL, current: Bool) -> Task<Outcome, Never> {
         let key = book.key?.rawValue ?? ""
         if let running = checks[key] { return running }
         let sync = sync
         let task = Task { @MainActor in
             await self.register([book])
-            let outcome = await Self.evaluate(book, sync: sync)
-            if outcome == .settled { self.settle(key) }
+            let outcome = await Self.evaluate(book, sync: sync, cacheIsCurrent: current)
+            if outcome == .settled { self.update(file) { $0.remove(key) } }
             self.checks[key] = nil
             return outcome
         }
@@ -145,7 +203,8 @@ public final class RelinkCoordinator {
     }
 
     /// The rule. Continues automatically only for a unique strong match into an empty key.
-    static func evaluate(_ book: Book, sync: any ProgressSyncService) async -> Outcome {
+    /// "No matches" settles only with a current cache.
+    static func evaluate(_ book: Book, sync: any ProgressSyncService, cacheIsCurrent: Bool) async -> Outcome {
         guard let identity = identity(of: book), let key = book.key else { return .settled }
         let candidates: [RelinkCandidate]
         do {
@@ -153,7 +212,7 @@ public final class RelinkCoordinator {
         } catch {
             return .couldNotCheck
         }
-        guard let top = candidates.first else { return .settled }
+        guard let top = candidates.first else { return cacheIsCurrent ? .settled : .notYet }
         let strong = top.match == .nextcloudFileID || top.match == .epubIdentifier
         let unique = candidates.filter { $0.match == top.match }.count == 1
         // An error counts as "has data".
@@ -167,18 +226,36 @@ public final class RelinkCoordinator {
         }
     }
 
-    private func settle(_ key: String) {
-        pending.remove(key)
-        save()
+    // MARK: Pending keys
+
+    private func pending(_ file: URL) -> Set<String> {
+        migrateLegacy(into: file)
+        return (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) } ?? []
     }
 
-    private func save() {
+    private func update(_ file: URL, _ change: (inout Set<String>) -> Void) {
+        var keys = pending(file)
+        change(&keys)
+        write(keys, to: file)
+    }
+
+    private func write(_ keys: Set<String>, to file: URL) {
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(pending).write(to: file, options: .atomic)
+            try JSONEncoder().encode(keys).write(to: file, options: .atomic)
         } catch {
             // Not saved: an unanswered question may not come back after a restart.
         }
+    }
+
+    /// An earlier build kept one list for the device. Its keys move to the first list used
+    /// (the account and sync folder in use), then it's removed.
+    private func migrateLegacy(into file: URL) {
+        guard let legacyFile, file != legacyFile, let data = try? Data(contentsOf: legacyFile) else { return }
+        let old = (try? JSONDecoder().decode(Set<String>.self, from: data)) ?? []
+        let existing = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Set<String>.self, from: $0) } ?? []
+        write(existing.union(old), to: file)
+        try? FileManager.default.removeItem(at: legacyFile)
     }
 }
 

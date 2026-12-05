@@ -315,12 +315,19 @@ Otherwise, with candidates, the App asks, with one row per candidate ("Continue 
 
 **When the question appears.** Before the book opens, as a sheet over the library:
 
-1. A new key is checked right away, usually during the download that happens when you open the book. Automatic cases and books without candidates are settled then.
-2. A book that needs an answer stays on a short list on this device (`Application Support/Library/relink-pending.json`) until it's answered.
-3. Opening that book shows the question instead of the reader. The reader doesn't open, and so can't save a position for the new key, until you answer. A save would make the new key look like it has data and change the outcome.
+1. A new key goes on a pending list and is checked right away, usually during the download that happens when you open the book. Automatic cases are settled then. A book without candidates settles only if the sync cache is current (see below).
+2. The pending list is kept per account and sync folder (`Sync/<account hash>/<folder hash>/relink-pending.json`; signed out, `Sync/local/<device ID>.relink-pending.json`), so a key is only ever checked against the data it was computed for. A list from an earlier build moves into the one in use.
+3. Opening a book with a pending key shows the question instead of the reader. The reader doesn't open, and so can't save a position for the new key, until you answer. A save would make the new key look like it has data and change the outcome.
 4. **Start Fresh** calls nothing and opens the book. Choosing a candidate calls `relink(newKey, continuing:)`, then opens the book at `progress(for: newKey)`, which the engine has already copied forward. **Cancel** leaves the book closed, and the question comes back the next time you open it, including after a restart.
 
-Signed out, the same rules run against the signed-out engine, so only this device's earlier copies can match.
+**Downloaded before the launch pull finishes.** Candidates come from the engine's cache, which the launch pull fills. "No candidates" is final only when that cache is current: the account's engine finished a launch pull online in this session. An offline pull doesn't count; the app checks the server before and after the pull.
+
+1. You open a book on a new device, or while the pull is slow or offline. The download gives it a new key, and the check finds no candidates yet. The key stays pending.
+2. Opening waits up to 3 seconds for the pull (as `pullOnOpen` does), then checks again. If the pull still hasn't finished, the book opens without asking, and the key stays pending.
+3. When the next launch pull finishes, pending keys are checked again in the background. No candidates now settles the key. A unique strong match continues automatically only if the new key still has no synced data. Anything else waits for the question at the next open.
+4. If you read the book in the meantime, the new key has data, so it never continues automatically. The next open asks, and you choose between where you are now (Start Fresh) and the earlier copy.
+
+Signed out, the same rules run against the signed-out engine. It never pulls, so its local candidates are final: only this device's earlier copies can match. Its `hasSyncedData` stays conservative without a launch scan, so matches there ask rather than continue automatically. When an account's engine couldn't start and the signed-out engine stands in, its results aren't final for that account.
 
 **Checking "no synced data".** Liliree answers "no data" only when it's sure. Before the relevant launch scans finish, after a scan error, or while quarantine recovery is incomplete, it answers "has data". Unknown stats folders are checked on demand, once per distinct linked key per launch, with listings only. Any entry or listing error counts as possible data. Identity registration alone does not count. The App should ask when emptiness cannot be verified.
 
@@ -546,6 +553,10 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | Errors count as "has data": ask, never auto-relink | `LibraryUITests.RelinkTests.aHasSyncedDataErrorAsks`; `LibraryUITests.RelinkTests.aCandidatesErrorAsksAndCanBeRetried` |
 | Start Fresh calls nothing; choosing a candidate relinks and opens at the copied position | `LibraryUITests.RelinkTests.startFreshCallsNothing`; `LibraryUITests.RelinkTests.choosingACandidateRelinksAndOpensAtTheCopiedPosition` |
 | No position is saved for the new key before the answer; an unanswered question comes back, also after a restart | `LibraryUITests.RelinkTests.noPositionIsSavedBeforeTheAnswer`; `LibraryUITests.RelinkTests.anUnansweredQuestionComesBackAfterARestart`; `LibraryUITests.RelinkTests.booksWithoutANewKeyOpenWithoutChecking` |
+| "No candidates" settles only with a current cache; pending keys are checked again after the next pull | `LibraryUITests.RelinkTests.noMatchesBeforeTheLaunchPullStaysPending`; `LibraryUITests.RelinkTests.pendingKeyIsRecheckedAfterThePullAndAutoContinuesWhenStillEmpty`; `LibraryUITests.RelinkTests.readingBeforeThePullFinishesMakesTheNextOpenAsk` |
+| An offline pull doesn't make the cache current; an online pull does; signed out, local results are final; a stand-in engine isn't | `LibraryUITests.RelinkTests.offlinePullDoesNotSettleNoMatches`; `LibraryUITests.RelinkTests.onlinePullMakesTheCacheCurrent`; `LibraryUITests.RelinkTests.signedOutNoMatchesSettles`; `LibraryUITests.RelinkTests.aFallbackEngineIsNotACurrentCache` |
+| The pending list is per account and sync folder; an earlier single list moves into the one in use | `LibraryUITests.RelinkTests.pendingListIsPerAccountAndFolder`; `LibraryUITests.RelinkTests.anEarlierSingleListMovesToTheFolderInUse` |
+| A failed relink keeps the question, with a message | `LibraryUITests.RelinkTests.failedRelinkReenablesTheSheetWithAMessage` |
 | The App registers identities for every book with a key, and checks each new key from a download or import | `LibraryUITests.RelinkTests.registersEveryBookWithAKey`; `LibraryUITests.RelinkTests.aDownloadReportsItsNewKeyOnce`; `LibraryUITests.RelinkTests.anImportedBookReportsItsKey` |
 | All data kinds count toward occupied state; identity alone does not; incomplete scans stay conservative | `RelinkingTests.hasDataForEveryKindLocallyAndOnServer`; `RelinkingTests.emptyRegisteredKeyIsEmptyAfterCompleteLaunchAndUnknownIsConservative` |
 | Unknown stats checked by listings only, cached per launch, including linked keys; errors count as data | `RelinkRecoveryTests.hasSyncedDataListsUnknownStatsOnDemand`; `RelinkRecoveryTests.hasSyncedDataListsEachLinkedStatsFolderOnce`; `RelinkRecoveryTests.hasSyncedDataOfflineStaysTrue` |

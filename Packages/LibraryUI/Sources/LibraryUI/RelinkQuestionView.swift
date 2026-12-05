@@ -8,18 +8,26 @@ import SwiftUI
 /// Cancel leaves the book closed; the question comes back next time.
 public struct RelinkQuestionView: View {
     private let question: RelinkCoordinator.Question
+    private let message: String?
+    private let isWorking: Bool
     private let answer: (RelinkCandidate?) -> Void
     private let retry: () -> Void
     private let cancel: () -> Void
-    @State private var working = false
 
+    /// - Parameters:
+    ///   - message: Why the last answer didn't go through. The buttons work again.
+    ///   - isWorking: An answer is being applied; the buttons wait.
     public init(
         question: RelinkCoordinator.Question,
+        message: String? = nil,
+        isWorking: Bool = false,
         answer: @escaping (RelinkCandidate?) -> Void,
         retry: @escaping () -> Void,
         cancel: @escaping () -> Void
     ) {
         self.question = question
+        self.message = message
+        self.isWorking = isWorking
         self.answer = answer
         self.retry = retry
         self.cancel = cancel
@@ -31,13 +39,11 @@ public struct RelinkQuestionView: View {
                 Section {
                     if question.couldNotCheck {
                         Button(String(localized: "Try Again", bundle: .module)) {
-                            working = true
                             retry()
                         }
                     } else {
                         ForEach(question.candidates, id: \.previousKey) { candidate in
                             Button(candidate.continueText) {
-                                working = true
                                 answer(candidate)
                             }
                             .accessibilityIdentifier("relink.candidate")
@@ -46,7 +52,9 @@ public struct RelinkQuestionView: View {
                 } header: {
                     Text(question.book.title)
                 } footer: {
-                    if question.couldNotCheck {
+                    if let message {
+                        Text(message)
+                    } else if question.couldNotCheck {
                         Text("Liliree couldn't look up where you were in an earlier copy of this book.", bundle: .module)
                     } else {
                         Text("You've read another copy of this book. Continue from where you were, or start from the beginning.", bundle: .module)
@@ -54,13 +62,12 @@ public struct RelinkQuestionView: View {
                 }
                 Section {
                     Button(String(localized: "Start Fresh", bundle: .module)) {
-                        working = true
                         answer(nil)
                     }
                     .accessibilityIdentifier("relink.startFresh")
                 }
             }
-            .disabled(working)
+            .disabled(isWorking)
             .navigationTitle(String(localized: "Continue Reading?", bundle: .module))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

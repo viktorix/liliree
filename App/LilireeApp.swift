@@ -44,7 +44,9 @@ struct LilireeApp: App {
         readerSettings.onUserChange = { typography.userChanged($0) }
         let relink = RelinkCoordinator(
             sync: sync.service,
-            file: LibraryDirectory.default.root.appending(path: "relink-pending.json")
+            cacheIsCurrent: { await sync.waitForCurrentCache(timeout: $0) },
+            pendingFile: { await sync.relinkPendingFile(timeout: $0) },
+            legacyFile: LibraryDirectory.default.root.appending(path: "relink-pending.json")
         )
         Self.wire(library, sync: sync, relink: relink)
         _accounts = State(initialValue: accounts)
@@ -196,15 +198,17 @@ struct RootView: View {
         }
         .onChange(of: sync.accountPulls) {
             // After each launch pull: the synced folder list (merged the first time), then typography
-            // if it's on, then this library's identities for re-linking.
+            // if it's on, then this library's identities for re-linking, and new keys that couldn't
+            // be settled before the pull.
             Task {
                 await sync.applyLibraryFolders(to: library)
                 await typography.applyAfterLaunch()
                 await relink.register(library.books)
+                await relink.recheckPending(in: library.books)
             }
         }
         .sheet(item: Binding(get: { relink.question }, set: { if $0 == nil { relink.dismiss() } })) { question in
-            RelinkQuestionView(question: question) { candidate in
+            RelinkQuestionView(question: question, message: relink.message, isWorking: relink.isAnswering) { candidate in
                 Task { if let book = await relink.answer(candidate) { path = [book] } }
             } retry: {
                 Task { if await relink.retry() { path = [question.book] } }
