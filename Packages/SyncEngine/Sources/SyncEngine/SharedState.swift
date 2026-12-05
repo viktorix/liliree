@@ -32,7 +32,7 @@ extension SyncEngine {
         var value = library
         value.devices = shared.library.value?.devices ?? []
         value.updatedAt = max(.now, (shared.library.value?.updatedAt ?? .distantPast).addingTimeInterval(0.001))
-        next.library.value = value
+        next.library.value = try SyncJSON.decode(SyncedLibrary.self, from: SyncJSON.encode(value))
         next.library.pending = UUID()
         next.libraryRestoreOnly = false
         next.libraryFoldersPending = true
@@ -46,7 +46,7 @@ extension SyncEngine {
         var next = shared
         var value = settings
         value.updatedAt = max(.now, (shared.settings.value?.updatedAt ?? .distantPast).addingTimeInterval(0.001))
-        next.settings.value = value
+        next.settings.value = try SyncJSON.decode(SyncedReaderSettings.self, from: SyncJSON.encode(value))
         next.settings.pending = UUID()
         try persistShared(next)
         rootGenerations["settings.json"] = UUID()
@@ -57,7 +57,8 @@ extension SyncEngine {
     /// Whole-file last-write-wins by save time. Concurrent offline edits lose one list.
     public func save(_ collections: [BookCollection]) throws {
         let timestamp = max(.now, (shared.collections.value?.value.updatedAt ?? .distantPast).addingTimeInterval(0.001))
-        let envelope = SyncEnvelope(value: CollectionList(collections: collections, updatedAt: timestamp))
+        let persistedTimestamp = try SyncJSON.decode(Date.self, from: SyncJSON.encode(timestamp))
+        let envelope = SyncEnvelope(value: CollectionList(collections: collections, updatedAt: persistedTimestamp))
         var next = shared
         next.collections.value = envelope
         next.collections.pending = UUID()
@@ -212,9 +213,14 @@ extension SyncEngine {
     private func heartbeatAttempt(at now: Date) async throws {
         try validateComponent(device.id)
         let previous = shared.deviceFiles?[device.id]
-        guard previous == nil || previous!.name != device.name
+        guard shared.pendingHeartbeat != nil || previous == nil || previous!.name != device.name
                 || now.timeIntervalSince(previous!.lastSeen) > 24 * 60 * 60 else { return }
-        let value = SyncedDevice(identity: device, lastSeen: now)
+        let value = shared.pendingHeartbeat ?? SyncedDevice(identity: device, lastSeen: now)
+        if shared.pendingHeartbeat == nil {
+            var next = shared
+            next.pendingHeartbeat = value
+            try persistShared(next)
+        }
         let path = remotePath("devices/\(device.id).json")
         let version = try await readVersionIfPresent(path)
         let remote = try version.map { try SyncJSON.decode(SyncedDevice.self, from: $0.data) }
@@ -224,7 +230,8 @@ extension SyncEngine {
         var next = shared
         if next.deviceFiles == nil { next.deviceFiles = [:] }
         next.deviceFiles?[device.id] = winner
-        next.lastSeen = now
+        next.lastSeen = winner.lastSeen
+        if next.pendingHeartbeat == value { next.pendingHeartbeat = nil }
         next.fingerprints[path] = fingerprint
         try persistShared(next)
     }
@@ -390,6 +397,7 @@ extension SyncEngine {
         while true {
             let snapshot = shared
             var operations: [SharedOperation] = []
+            if snapshot.pendingHeartbeat != nil { operations.append(.heartbeat) }
             if snapshot.library.pending != nil { operations.append(.library) }
             if snapshot.settings.pending != nil { operations.append(.settings) }
             if snapshot.collections.pending != nil { operations.append(.collections) }
@@ -401,6 +409,7 @@ extension SyncEngine {
             for operation in operations {
                 do {
                     switch operation {
+                    case .heartbeat: try await heartbeat()
                     case .library: try await pushLibrary()
                     case .settings: try await pushSettings()
                     case .collections: try await pushCollections()
@@ -615,5 +624,5 @@ extension SyncEngine {
 }
 
 private enum SharedOperation {
-    case library, settings, collections, marker(String), metadata(String), stats(String), links(String)
+    case heartbeat, library, settings, collections, marker(String), metadata(String), stats(String), links(String)
 }

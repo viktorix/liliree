@@ -22,11 +22,12 @@ struct CollectionList: Codable, Sendable {
 
 struct SharedState: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
-        case unprotectedWrites, library, libraryRestoreOnly, libraryFoldersPending, lastSeen, settings, collections, fingerprints, deviceFiles, legacyDevices
+        case pendingHeartbeat, unprotectedWrites, library, libraryRestoreOnly, libraryFoldersPending, lastSeen, settings, collections, fingerprints, deviceFiles, legacyDevices
     }
 
     var identities: [String: BookIdentity]?
     var links: [String: QueuedValue<SyncEnvelope<BookLinks>>]?
+    var pendingHeartbeat: SyncedDevice?
     var unprotectedWrites: [String]?
     var legacyDevices: [String: SyncedDevice]?
     var deviceFiles: [String: SyncedDevice]?

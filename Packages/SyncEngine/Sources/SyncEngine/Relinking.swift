@@ -14,13 +14,17 @@ extension SyncEngine {
     }
 
     func cachedIdentity(_ key: String) -> BookIdentity? {
-        if let identity = records[key]?.remote?.identity { return identity }
-        if let identity = shared.markers[key]?.value?.identity ?? shared.markers[key]?.remoteIdentity { return identity }
-        if let identity = shared.metadata[key]?.value?.identity ?? shared.metadata[key]?.remoteIdentity { return identity }
-        for entry in shared.stats.sorted(by: { $0.key < $1.key }) where entry.key.hasPrefix(key + "/") {
-            if let identity = entry.value.value?.identity ?? entry.value.remoteIdentity { return identity }
+        if let identity = shared.markers[key]?.value?.identity { return identity }
+        if let identity = shared.metadata[key]?.value?.identity { return identity }
+        let stats = shared.stats.sorted(by: { $0.key < $1.key }).filter { $0.key.hasPrefix(key + "/") }
+        for entry in stats {
+            if let identity = entry.value.value?.identity { return identity }
         }
-        return shared.links?[key]?.value?.identity
+        if let identity = shared.links?[key]?.value?.identity { return identity }
+        if let identity = records[key]?.remote?.identity { return identity }
+        if let identity = shared.markers[key]?.remoteIdentity { return identity }
+        if let identity = shared.metadata[key]?.remoteIdentity { return identity }
+        return stats.compactMap { $0.value.remoteIdentity }.first
     }
 
     private func latestProgress(_ key: String) -> ReadingProgress? {
@@ -48,7 +52,9 @@ extension SyncEngine {
         return result.sorted {
             if $0.match != $1.match { return $0.match > $1.match }
             let left = $0.progress?.updatedAt, right = $1.progress?.updatedAt
-            if left != right { return (left ?? .distantPast) > (right ?? .distantPast) }
+            if left == nil, right != nil { return false }
+            if left != nil, right == nil { return true }
+            if let left, let right, left != right { return left > right }
             return $0.previousKey.rawValue < $1.previousKey.rawValue
         }
     }
@@ -77,12 +83,12 @@ extension SyncEngine {
             try save(progress)
         }
         if var marker = shared.markers[old]?.value?.value,
-           marker.updatedAt > (shared.markers[new]?.value?.value.updatedAt ?? .distantPast) {
+           shared.markers[new]?.value == nil || marker.updatedAt > shared.markers[new]!.value!.value.updatedAt {
             marker.marker?.bookKey = newKey
             try queueMarker(marker, key: newKey)
         }
         if var metadata = shared.metadata[old]?.value?.value,
-           metadata.updatedAt > (shared.metadata[new]?.value?.value.updatedAt ?? .distantPast) {
+           shared.metadata[new]?.value == nil || metadata.updatedAt > shared.metadata[new]!.value!.value.updatedAt {
             metadata.bookKey = newKey
             try save(metadata)
         }

@@ -56,7 +56,7 @@ books, a new device makes **one listing + three reads** on its first launch, the
 one read. A missing folder is empty. Providers with neither validator require reads
 on every launch. These are the progress-only counts.
 
-The complete launch lists the sync root, `progress/`, `devices/`, `markers/` and
+The complete launch lists the sync root, `progress/`, `devices/`, `markers/`,
 `metadata/` and `links/` once each. Root library/settings/collections and all listed device,
 marker and metadata files are read only when their fingerprints change or are
 missing/unusable. Etags take priority over full-precision modified dates; empty
@@ -114,14 +114,16 @@ even after library.json stops containing them.
 Each device writes only `devices/<deviceID>.json`, a plain `SyncedDevice`, with a versioned
 read and conditional write. A newer server heartbeat wins when device IDs coincide. It writes at launch only when no entry is known, the stored
 lastSeen is more than 24 hours old, or its name changed. The successful heartbeat
-is cached durably, so a restart retains the throttle. Device files are fingerprinted
+is cached durably, so a restart retains the throttle. Failed heartbeat writes
+remain queued in `shared.json` across restart and retry on launch or flush. Device files are fingerprinted
 and checked against their filename IDs on read. A missing devices folder means no
 device files (legacy library entries still apply).
 `save(_ settings:)` is the only way settings become pending. The engine never
 consults `syncTypography`; the App decides when to read/apply/save preferences.
 Library and settings saves stamp `updatedAt` with the save time, advancing at least
 one millisecond past the previous local value. Uploads use timestamp last write wins;
-equal timestamps keep the server. A stale pending settings save cannot replace newer
+timestamps use persisted millisecond precision so ties keep the server even before
+a restart. A stale pending settings save cannot replace newer
 server preferences, even during launch.
 
 Collections use an envelope whose value contains `collections` and `updatedAt`.
@@ -155,7 +157,7 @@ Local storage under `localDirectory`:
 
 ```text
 scope.json                  Sync folder/device scope (App isolates accounts)
-shared.json                 Library, settings, collections, devices, fingerprints, unprotectedWrites
+shared.json                 Library, settings, collections, devices, fingerprints, pendingHeartbeat, unprotectedWrites
 identities/<bookKey>.json    Registered per-book identity
 links/<bookKey>.json         Previous keys, remote schema, pending queue revision
 progress/<bookKey>.json      Local position, remote cache, fingerprint, queue revision

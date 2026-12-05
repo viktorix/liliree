@@ -17,7 +17,7 @@ struct SafetyTests {
         try await a.pushPending()
         #expect(try await remote(f).percent == 0.9)
         #expect(await a.records["book"]?.pending == nil)
-                let condition = try #require(await f.storage.conditions.last)
+        let condition = try #require(await f.storage.conditions.last)
         if existing { if case .ifMatch = condition {} else { Issue.record("Expected If-Match") } }
         else { #expect(condition == .ifAbsent) } // retry adopts without writing
         #expect(await f.storage.progressReads.count == 3)
@@ -141,4 +141,85 @@ struct SafetyTests {
         #expect(await a.shared.unprotectedWrites == [path("book")])
         #expect(await a.records["book"]?.fingerprint == nil)
     }
+    @Test func sameDeviceStatsRaceMergesBothEnginesSessions() async throws {
+        let f = try Fixture(); defer { f.clean() }
+        let a = try f.engine("a")
+        let duplicate = try SyncEngine(storage: f.storage, configuration: .init(), device: .init(id: "a", name: "a"),
+            localDirectory: f.directory.appendingPathComponent("duplicate"))
+        try await a.append(session("a", start: 10))
+        try await duplicate.append(session("a", start: 20))
+        try await duplicate.pushPending()
+        let path = "/.liliree/stats/book/a.json"
+        let concurrent = try await f.mock.readFile(at: path)
+        try await f.mock.deleteItem(at: path)
+        await f.mock.changeFileBeforeNextWrite(at: path, to: concurrent)
+        try await a.pushPending()
+        #expect(try await a.sessions(for: .init(rawValue: "book")).count == 2)
+        #expect(await f.storage.conditions.count == 3)
+    }
+
+    @Test func heartbeatConflictRetainsDurableQueueForFlushAndProtectsNewerDevice() async throws {
+        let f = try Fixture(); defer { f.clean() }
+        let a = try f.engine("a"), path = "/.liliree/devices/a.json"
+        await f.storage.setWriteFailure(.preconditionFailed(path: path))
+        await #expect(throws: CloudError.preconditionFailed(path: path)) { try await a.heartbeat() }
+        #expect(await f.storage.conditions.count == 3)
+        #expect(await a.shared.pendingHeartbeat != nil)
+        let restarted = try f.engine("a")
+        #expect(await restarted.shared.pendingHeartbeat != nil)
+        await f.storage.setWriteFailure(nil)
+        let newer = SyncedDevice(identity: .init(id: "a", name: "Other engine"), lastSeen: .now.addingTimeInterval(100))
+        await f.mock.changeFileBeforeNextWrite(at: path, to: try SyncJSON.encode(newer))
+        try await restarted.pushPending()
+        #expect(await restarted.shared.pendingHeartbeat == nil)
+        let result = try SyncJSON.decode(SyncedDevice.self, from: await f.mock.readFile(at: path))
+        #expect(result.name == "Other engine")
+        #expect(await f.storage.conditions.last != .always)
+    }
+
+    @Test(arguments: ["markers", "metadata"])
+    func perBookRaceKeepsNewerValue(_ kind: String) async throws {
+        let f = try Fixture(); defer { f.clean() }
+        let a = try f.engine("a"), key = BookKey(rawValue: "book")
+        let path = "/.liliree/\(kind)/book.json"
+        let newer: Data
+        if kind == "markers" {
+            try await a.save(StopMarker(bookKey: key, locator: .init(totalProgression: 0.2), createdAt: Date(timeIntervalSince1970: 10)))
+            newer = try SyncJSON.encode(SyncEnvelope(value: MarkerState(removedAt: Date(timeIntervalSince1970: 20))))
+        } else {
+            try await a.save(MetadataOverride(bookKey: key, title: "Older", updatedAt: Date(timeIntervalSince1970: 10)))
+            newer = try SyncJSON.encode(SyncEnvelope(value: MetadataOverride(bookKey: key, title: "Newer", updatedAt: Date(timeIntervalSince1970: 20))))
+        }
+        await f.mock.changeFileBeforeNextWrite(at: path, to: newer)
+        try await a.pushPending()
+        #expect(try await f.mock.readFile(at: path) == newer)
+        if kind == "markers" { #expect(try await a.marker(for: key) == nil) }
+        else { #expect(try await a.metadataOverride(for: key)?.title == "Newer") }
+    }
+
+    @Test(arguments: ["library", "settings", "collections"])
+    func equalPersistedSaveTimestampsKeepServer(_ kind: String) async throws {
+        let f = try Fixture(); defer { f.clean() }
+        let a = try f.engine("a")
+        let data: Data
+        if kind == "library" {
+            try await a.save(SyncedLibrary(folders: ["/Local"]))
+            let value = try #require(await a.library())
+            data = try SyncJSON.encode(SyncedLibrary(folders: ["/Server"], updatedAt: value.updatedAt))
+        } else if kind == "settings" {
+            try await a.save(SyncedReaderSettings(theme: .light))
+            let value = try #require(await a.settings())
+            data = try SyncJSON.encode(SyncedReaderSettings(theme: .dark, updatedAt: value.updatedAt))
+        } else {
+            try await a.save([BookCollection(name: "Local", updatedAt: .now)])
+            let date = try #require(await a.shared.collections.value?.value.updatedAt)
+            data = try SyncJSON.encode(SyncEnvelope(value: CollectionList(collections: [], updatedAt: date)))
+        }
+        let path = "/.liliree/\(kind).json"
+        await f.mock.addFile(path, data: data)
+        try await a.pushPending()
+        #expect(await f.storage.writes.isEmpty)
+        #expect(try await f.mock.readFile(at: path) == data)
+    }
+
 }
