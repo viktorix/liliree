@@ -1,6 +1,6 @@
 import Core
 import ReadiumNavigator
-import ReadiumShared
+@preconcurrency import ReadiumShared
 import SwiftUI
 import UIKit
 
@@ -9,11 +9,13 @@ import UIKit
 /// - Paged mode: tap or swipe the edges to turn pages.
 /// - Scroll mode: scroll vertically. Edge taps do nothing; a tap anywhere shows controls.
 ///
-/// Reopens the book where the reader left off, and saves progress on every page turn.
+/// Reopens the book where the reader left off, and saves progress on every page turn. If
+/// another device is further ahead, offers to go there.
 public struct ReaderView: View {
     private let book: Book
     private let settings: ReaderSettings
     private let sync: any ProgressSyncService
+    private let device: DeviceIdentity
 
     @State private var state: LoadState = .loading
     @State private var controlsVisible = true
@@ -21,6 +23,11 @@ public struct ReaderView: View {
     /// Per-book reading mode. `nil` means "Use default".
     @State private var modeOverride: ReadingMode?
     @State private var override: MetadataOverride?
+    @State private var position: ReadingPosition?
+    /// Another device's position, offered with "Go there?".
+    @State private var offer: ReadingProgress?
+    @State private var saveGate = ProgressSaveGate()
+    @State private var navigation: NavigationRequest?
     @Environment(\.colorScheme) private var systemColorScheme
 
     private enum LoadState {
@@ -29,10 +36,11 @@ public struct ReaderView: View {
         case failed(String)
     }
 
-    public init(book: Book, settings: ReaderSettings, sync: any ProgressSyncService) {
+    public init(book: Book, settings: ReaderSettings, sync: any ProgressSyncService, device: DeviceIdentity) {
         self.book = book
         self.settings = settings
         self.sync = sync
+        self.device = device
     }
 
     private var preferences: ReaderPreferences { settings.preferences }
@@ -63,6 +71,13 @@ public struct ReaderView: View {
                     modeOverride: Binding(get: { modeOverride }, set: { setModeOverride($0) })
                 )
             }
+            .overlay(alignment: .bottom) {
+                if let offer, case .loaded = state {
+                    ResumePromptView(message: ResumePrompt.message(for: offer), goThere: goThere, stay: { self.offer = nil })
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.default, value: offer)
             .task(id: book.id) { await load() }
     }
 
@@ -85,13 +100,11 @@ public struct ReaderView: View {
                 publication: publication,
                 format: book.format,
                 initialLocation: initialLocation,
+                navigation: navigation,
                 epubPreferences: preferences.epubPreferences(mode: mode, dark: isDark),
                 pdfPreferences: preferences.pdfPreferences(mode: mode, dark: isDark),
                 onCenterTap: { controlsVisible.toggle() },
-                onLocationChange: { locator in
-                    if controlsVisible, !showingSettings { controlsVisible = false }
-                    saveProgress(locator)
-                }
+                onLocationChange: locationChanged
             )
             .ignoresSafeArea()
             .accessibilityIdentifier("reader.content")
@@ -108,31 +121,56 @@ public struct ReaderView: View {
 
     private func load() async {
         // Synced state is best effort: offline or missing state just opens at the start.
-        async let progress = try? book.key.asyncFlatMap { try await sync.progress(for: $0) }
+        let position = book.key.map { ReadingPosition(key: $0, device: device, sync: sync) }
+        self.position = position
+        saveGate = ProgressSaveGate()
+        // The server check runs while the book file opens; the start position is chosen after both.
+        async let opening = position?.open()
         async let storedOverride = try? book.key.asyncFlatMap { try await sync.metadataOverride(for: $0) }
         do {
             let publication = try await PublicationLoader().open(book)
             override = await storedOverride ?? nil
             modeOverride = override?.readingMode
-            let initialLocation = try (await progress ?? nil).flatMap { try Locator($0.locator) }
+            let opened = await opening
+            // A position that can't be resolved opens at the start. Nothing is saved over it
+            // until the reader turns a page (see `ProgressSaveGate`).
+            var initialLocation: Locator?
+            if let start = opened?.start { initialLocation = await publication.resolve(start.locator) }
+            saveGate = ProgressSaveGate(openedAt: .now, start: initialLocation.flatMap { try? BookLocator($0) })
             state = .loaded(publication, initialLocation: initialLocation)
             controlsVisible = false
+            offer = opened?.offer
+            if let opened, let position, let latePull = opened.latePull {
+                let pulled = await latePull.value
+                if offer == nil, let late = await position.offer(afterLatePull: pulled, openedAt: opened.start) {
+                    offer = late
+                }
+            }
         } catch {
             state = .failed(error.localizedDescription)
         }
     }
 
-    private func saveProgress(_ locator: Locator) {
-        guard let key = book.key, let bookLocator = try? BookLocator(locator) else { return }
-        let progress = ReadingProgress(
-            bookKey: key,
-            locator: bookLocator,
-            percent: locator.locations.totalProgression ?? 0,
-            positionIndex: locator.locations.position,
-            updatedAt: .now,
-            deviceName: UIDevice.current.name
-        )
-        Task { try? await sync.save(progress) }
+    private func locationChanged(_ locator: Locator) {
+        if controlsVisible, !showingSettings { controlsVisible = false }
+        guard let position, let bookLocator = try? BookLocator(locator), saveGate.shouldSave(bookLocator) else { return }
+        // Turning the page answers the prompt with "Stay".
+        offer = nil
+        Task { try? await position.save(bookLocator) }
+    }
+
+    /// Navigates to the offered position, then saves it as this device's newest position.
+    private func goThere() {
+        guard let offer, let position, case let .loaded(publication, _) = state else { return }
+        self.offer = nil
+        Task {
+            // An offered position that can't be found in this file leaves the reader where it is.
+            guard let target = await publication.resolve(offer.locator) else { return }
+            navigation = NavigationRequest(locator: target) { moved in
+                guard moved, let saved = try? BookLocator(target) else { return }
+                Task { try? await position.accept(offer, at: saved) }
+            }
+        }
     }
 
     /// The per-book mode is stored in the book's metadata override, so it follows the book
@@ -157,10 +195,19 @@ private extension Optional {
 
 /// Hosts Readium's EPUB or PDF navigator. In paged mode, edge taps and swipes turn pages;
 /// other taps call `onCenterTap`.
+/// A request to move the navigator, made once per request.
+struct NavigationRequest {
+    let id = UUID()
+    let locator: Locator
+    /// Called with whether the navigator moved.
+    let completion: @MainActor (Bool) -> Void
+}
+
 struct NavigatorView: UIViewControllerRepresentable {
     let publication: Publication
     let format: BookFormat
     let initialLocation: Locator?
+    let navigation: NavigationRequest?
     let epubPreferences: EPUBPreferences
     let pdfPreferences: PDFPreferences
     let onCenterTap: () -> Void
@@ -204,6 +251,7 @@ struct NavigatorView: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIViewController, context: Context) {
         context.coordinator.parent = self
         context.coordinator.submit(epub: epubPreferences, pdf: pdfPreferences)
+        if let navigation { context.coordinator.navigate(navigation) }
     }
 
     @MainActor
@@ -225,6 +273,7 @@ struct NavigatorView: UIViewControllerRepresentable {
         private var edgeTaps: DirectionalNavigationAdapter?
         private var submittedEPUB: EPUBPreferences?
         private var submittedPDF: PDFPreferences?
+        private var handledNavigation: UUID?
 
         func bind(_ navigator: Navigator) {
             self.navigator = navigator
@@ -251,6 +300,19 @@ struct NavigatorView: UIViewControllerRepresentable {
                 navigator.submitPreferences(pdf)
             default:
                 break
+            }
+        }
+
+        func navigate(_ request: NavigationRequest) {
+            guard request.id != handledNavigation, let navigator else { return }
+            handledNavigation = request.id
+            Task {
+                // Through the concrete navigators, which are main-actor view controllers.
+                let moved = switch navigator {
+                case let .epub(epub): await epub.go(to: request.locator, options: NavigatorGoOptions(animated: false))
+                case let .pdf(pdf): await pdf.go(to: request.locator, options: NavigatorGoOptions(animated: false))
+                }
+                request.completion(moved)
             }
         }
 

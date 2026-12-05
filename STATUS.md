@@ -35,8 +35,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Signing: copy `Local.xcconfig.example` to `Local.xcconfig` and set `DEVELOPMENT_TEAM` to build for a device.
 - Sign in: the empty library and Settings offer "Sign In". The account (server and login name, no password) is saved in `account.json`. Settings shows the account and "Sign Out", which removes the Keychain item, the library folders, and server books with their downloads. Books on This Device stay.
 - The app runs on CloudClient (`NextcloudLoginService`, and `CloudClient` for the signed-in account). The library is rebuilt for the new account when you sign in or out. While signed out, leftover server books are cleared at launch.
-- Progress is still saved on this device only, through `MockProgressSyncService`, until SyncEngine lands.
-- The Core mocks remain for previews and tests. In DEBUG builds, `-LilireeUseMocks YES` runs the app on them for screenshots and automation.
+- The Core mocks remain for previews and tests. In DEBUG builds, `-LilireeUseMocks YES` runs the app on `MockCloudFileService` for screenshots and automation, with the real SyncEngine (see phase 2).
 - To do: sign in, list, download and fetch covers against a live Nextcloud server on a device.
 
 ### Core
@@ -79,6 +78,29 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Local sync folder and typography configuration, including E2EE validation, and a credential-free QR setup payload.
 - Sync lifecycle, cross-device resume prompts, and confirmed import apply contracts. Mocks cover the Settings screens and a sample EPUB with newer local import progress and an iPad further ahead.
 - SyncEngine and MoonImport implementation start after the Core PR merges. Moon+ samples are available to the owner outside the repo.
+
+### App
+- Runs SyncEngine (PR 1: engine and reading position). `MockProgressSyncService` is left for previews and unit tests only.
+- One engine per signed-in account, sync folder and device, created off the main thread. While signed out, a signed-out engine (storage that is always offline) keeps saves on this device.
+- Lifecycle: `pullOnLaunch` when an engine starts; `flush` when a book closes and when the scene goes inactive or to the background, inside a background task.
+- Sign out uploads pending changes before the app password is removed.
+- Settings shows sync problems as a footer under Account: "Sync isn't available: …", "Update Liliree to keep syncing.", or the last failed sync. Offline shows nothing. No alerts.
+- Debug: `-LilireeUseMocks YES` runs SyncEngine over `MockCloudFileService`, with stores under `tmp/LilireeMockSync/`. Add `-LilireeMockSignedIn YES` to sign in to the mock server.
+- Checked in the simulator with mocks: a page turn saves, going to the background uploads, and a relaunch reopens at the saved page without saving again.
+- Next: PR 2 (library folders, typography sync, sync folder), then PR 3 (re-linking). QR setup and the Moon+ import screens come later.
+
+### LibraryUI
+- `SyncController` owns the engines and switches them when the account changes, flushing the old one first. `SyncServiceProxy` is what screens use; calls wait while an engine starts.
+- Device ID: a UUID in the Keychain (`AfterFirstUnlockThisDeviceOnly`, not synchronizable), so a backup restored onto another iPhone doesn't bring it. If it can't be read or saved, sync is unavailable and Settings says so; no temporary ID is used.
+- Local stores: `Application Support/Sync/<account hash>/<folder hash>/<deviceID>/` and `Sync/local/<deviceID>/` when signed out. Hashes are SHA-256 hex; no server address, login name or folder name appears in a path. `Sync/` is excluded from backup. The per-account sync configuration is `Sync/<account hash>/configuration.json` (default `/.liliree`, typography sync off).
+- Signing in copies positions, markers, metadata and sessions saved while signed out into the account, with their original timestamps, only if newer. A record per account stops a marker removed elsewhere from coming back. Signing out gives books on This Device the account's newer state.
+- If the account's engine can't start, saves go to the signed-out store and Settings says sync isn't available; the next launch tries again and copies them forward.
+
+### ReaderUI
+- `ReaderView` takes the `DeviceIdentity`; saved positions carry its ID and name.
+- Open: `pullOnOpen` first (waits at most 3 seconds, then opens from this device and can still offer a late result), then the saved position. Percent-only positions are resolved with Readium; if that fails the book opens at the start.
+- "You're on page 212 on iPad. Go there?" (or "at 42%" without a page) appears at the bottom after the book opens. Go There moves, then saves that position as this device's, newest. Stay, or turning the page, saves nothing extra.
+- The opening position is never saved again by itself, so opening a book and leaving can't replace a newer position from another device. Only a page turn saves.
 
 ### CloudClient
 - Nextcloud app passwords are saved as synchronizable iCloud Keychain items. Existing device-only items still load and can be removed.
