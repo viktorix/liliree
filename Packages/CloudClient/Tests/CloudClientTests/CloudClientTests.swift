@@ -62,6 +62,9 @@ import Testing
                  "/Library/My Sync/../settings.json", "/Library/My Sync"] {
         let error = CloudError.notFound(path: path)
         await #expect(throws: error) { try await cloud.readFile(at: path) }
+        await #expect(throws: error) { try await cloud.readVersionedFile(at: path) }
+        await #expect(throws: error) { try await cloud.writeFile(Data(), to: path, condition: .ifMatch("etag")) }
+        await #expect(throws: error) { try await cloud.writeFile(Data(), to: path, condition: .ifAbsent) }
         await #expect(throws: error) { try await cloud.writeFile(Data(), to: path) }
         await #expect(throws: error) { try await cloud.deleteItem(at: path) }
     }
@@ -211,16 +214,27 @@ private actor SyncFolderStorage {
     private var encryptedFolder: String?
     private let missingParentStatus: Int
     private let forcedWriteStatus: Int?
+    private let readHeaders: [String: String]
+    private let writeHeaders: [String: String]
+    private let successWriteStatus: Int
+    private(set) var writeRequests: [[String: String]] = []
+    private(set) var writtenData: [Data] = []
 
     private(set) var folderChecks: [String] = []
     private(set) var createdFolders: [String] = []
     private(set) var fileReads: [String] = []
     private(set) var fileWrites: [String] = []
 
-    init(missingFolders: Set<String> = [], missingParentStatus: Int = 409, forcedWriteStatus: Int? = nil) {
+    init(
+        missingFolders: Set<String> = [], missingParentStatus: Int = 409, forcedWriteStatus: Int? = nil,
+        readHeaders: [String: String] = [:], writeHeaders: [String: String] = [:], successWriteStatus: Int = 204
+    ) {
         self.missingFolders = missingFolders
         self.missingParentStatus = missingParentStatus
         self.forcedWriteStatus = forcedWriteStatus
+        self.readHeaders = readHeaders
+        self.writeHeaders = writeHeaders
+        self.successWriteStatus = successWriteStatus
     }
 
     func folderItems(_ folder: DAVPath) -> [CloudItem] {
@@ -252,11 +266,26 @@ private actor SyncFolderStorage {
         return Data("{}".utf8)
     }
 
-    func write(_ path: DAVPath) -> NKError {
+    func readResponse(_ path: DAVPath) throws -> CloudClient.SyncFileResponse {
+        CloudClient.SyncFileResponse(data: try read(path), response: try response(status: 200, headers: readHeaders))
+    }
+
+    func write(_ data: Data, path: DAVPath, options: NKRequestOptions) throws -> CloudClient.SyncFileResponse {
         fileWrites.append(path.value)
-        if let forcedWriteStatus { return NKError(errorCode: forcedWriteStatus) }
-        if missingFolders.contains(path.parent.value) { return NKError(errorCode: missingParentStatus) }
-        return .success
+        writeRequests.append(options.customHeader ?? [:])
+        writtenData.append(data)
+        let status = forcedWriteStatus ?? (missingFolders.contains(path.parent.value) ? missingParentStatus : successWriteStatus)
+        return CloudClient.SyncFileResponse(
+            response: try response(status: status, headers: writeHeaders),
+            error: (200..<300).contains(status) ? .success : NKError(errorCode: status)
+        )
+    }
+
+    private func response(status: Int, headers: [String: String]) throws -> HTTPURLResponse {
+        try #require(HTTPURLResponse(
+            url: URL(string: "https://cloud.example/remote.php/dav/files/reader/.liliree/settings.json")!,
+            statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers
+        ))
     }
 
     func createFolder(_ folder: DAVPath) {
@@ -267,8 +296,8 @@ private actor SyncFolderStorage {
 
 private func cachedSyncFolderClient(_ storage: SyncFolderStorage) throws -> CloudClient {
     let transport = CloudClient.SyncFileTransport(
-        read: { try await storage.read($0) },
-        write: { _, path in await storage.write(path) },
+        read: { try await storage.readResponse($0) },
+        write: { try await storage.write($0, path: $1, options: $2) },
         createFolder: { await storage.createFolder($0) }
     )
     return try syncFolderClient(.init(), syncFileTransport: transport) { await storage.folderItems($0) }
@@ -382,4 +411,113 @@ struct TestCredentialStore: NextcloudCredentialStore {
     func remove(_ account: CloudAccount) {
         accounts.withLock { $0[account] = nil }
     }
+}
+
+@Test(arguments: [201, 204])
+func ifMatchSendsQuotedETagAndReturnsNewETag(status: Int) async throws {
+    let storage = SyncFolderStorage(
+        readHeaders: ["ETag": "\"old-version\""],
+        writeHeaders: ["eTAG": "\"new-version\"", "OC-ETag": "fallback"], successWriteStatus: status
+    )
+    let cloud = try cachedSyncFolderClient(storage)
+    let path = "/.liliree/progress/book.json"
+    let read = try await cloud.readVersionedFile(at: path)
+    #expect(read.data == Data("{}".utf8))
+    #expect(read.etag == "\"old-version\"")
+    let etag = try #require(read.etag)
+    let data = Data("{\"percent\":50}".utf8)
+    let result = try await cloud.writeFile(data, to: path, condition: .ifMatch(etag))
+    #expect(result == "\"new-version\"")
+    #expect(await storage.writeRequests == [["If-Match": etag]])
+    #expect(await storage.writtenData == [data])
+    #expect(await storage.createdFolders.isEmpty)
+}
+
+@Test(arguments: [WriteCondition.always, .ifMatch("\"stale\""), .ifAbsent])
+func preconditionFailureKeepsFolderCache(condition: WriteCondition) async throws {
+    let storage = SyncFolderStorage(forcedWriteStatus: 412)
+    let cloud = try cachedSyncFolderClient(storage)
+    let path = "/.liliree/progress/book.json"
+    _ = try await cloud.readVersionedFile(at: path)
+    await #expect(throws: CloudError.preconditionFailed(path: path)) {
+        try await cloud.writeFile(Data(), to: path, condition: condition)
+    }
+    _ = try await cloud.readFile(at: path)
+    #expect(await storage.folderChecks == ["/.liliree", "/.liliree/progress"])
+    #expect(await storage.fileWrites == [path])
+    #expect(await storage.createdFolders.isEmpty)
+    let headers: [String: String] = switch condition {
+    case .always: [:]
+    case .ifMatch(let etag): ["If-Match": etag]
+    case .ifAbsent: ["If-None-Match": "*"]
+    }
+    #expect(await storage.writeRequests == [headers])
+}
+
+@Test(arguments: [404, 409])
+func ifMatchMissingCachedParentFailsWithoutRecreation(status: Int) async throws {
+    let storage = SyncFolderStorage(missingParentStatus: status)
+    let cloud = try cachedSyncFolderClient(storage)
+    let folder = "/.liliree/progress"
+    let path = folder + "/book.json"
+    _ = try await cloud.readFile(at: path)
+    await storage.removeFolder(folder)
+    await #expect(throws: CloudError.preconditionFailed(path: path)) {
+        try await cloud.writeFile(Data(), to: path, condition: .ifMatch("old"))
+    }
+    #expect(await storage.createdFolders.isEmpty)
+    #expect(await storage.fileWrites == [path])
+    await #expect(throws: CloudError.notFound(path: folder)) { try await cloud.readFile(at: path) }
+    #expect(await storage.folderChecks == ["/.liliree", folder, "/.liliree", folder])
+}
+
+@Test func ifMatchMissingUncachedParentFailsWithoutUploadOrRecreation() async throws {
+    let folder = "/.liliree/progress"
+    let path = folder + "/book.json"
+    let storage = SyncFolderStorage(missingFolders: [folder])
+    let cloud = try cachedSyncFolderClient(storage)
+    await #expect(throws: CloudError.preconditionFailed(path: path)) {
+        try await cloud.writeFile(Data(), to: path, condition: .ifMatch("old"))
+    }
+    #expect(await storage.createdFolders.isEmpty)
+    #expect(await storage.fileWrites.isEmpty)
+}
+
+@Test(arguments: [404, 409])
+func ifAbsentRecreatesMissingParentAndRetainsCondition(status: Int) async throws {
+    let folder = "/.liliree/progress"
+    let path = folder + "/book.json"
+    let storage = SyncFolderStorage(missingParentStatus: status)
+    let cloud = try cachedSyncFolderClient(storage)
+    _ = try await cloud.readFile(at: path)
+    await storage.removeFolder(folder)
+    let result = try await cloud.writeFile(Data(), to: path, condition: .ifAbsent)
+    #expect(result == nil)
+    #expect(await storage.createdFolders == [folder])
+    #expect(await storage.writeRequests == [["If-None-Match": "*"], ["If-None-Match": "*"]])
+}
+
+@Test func ifAbsentRetriesOnlyOnce() async throws {
+    let path = "/.liliree/progress/book.json"
+    let storage = SyncFolderStorage(forcedWriteStatus: 409)
+    let cloud = try cachedSyncFolderClient(storage)
+    await #expect(throws: CloudError.server(statusCode: 409)) {
+        try await cloud.writeFile(Data(), to: path, condition: .ifAbsent)
+    }
+    #expect(await storage.fileWrites == [path, path])
+}
+
+@Test func versionedReadDoesNotGuessAnETag() async throws {
+    let storage = SyncFolderStorage(readHeaders: ["OC-ETag": "not-a-get-etag"])
+    let cloud = try cachedSyncFolderClient(storage)
+    let result = try await cloud.readVersionedFile(at: "/.liliree/settings.json")
+    #expect(result == VersionedData(data: Data("{}".utf8)))
+}
+
+@Test func putFallsBackToOCETag() async throws {
+    let storage = SyncFolderStorage(writeHeaders: ["oc-etag": "\"fallback\""])
+    let cloud = try cachedSyncFolderClient(storage)
+    let etag = try await cloud.writeFile(Data(), to: "/.liliree/settings.json", condition: .always)
+    #expect(etag == "\"fallback\"")
+    #expect(await storage.writeRequests == [[:]])
 }

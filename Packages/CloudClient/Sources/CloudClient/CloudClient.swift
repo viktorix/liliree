@@ -19,9 +19,15 @@ public actor CloudClient: CloudFileService {
 
     /// Overrides sync-file transfers and folder creation in tests.
     struct SyncFileTransport: Sendable {
-        var read: @Sendable (DAVPath) async throws -> Data
-        var write: @Sendable (Data, DAVPath) async throws -> NKError
+        var read: @Sendable (DAVPath) async throws -> SyncFileResponse
+        var write: @Sendable (Data, DAVPath, NKRequestOptions) async throws -> SyncFileResponse
         var createFolder: @Sendable (DAVPath) async throws -> Void
+    }
+
+    struct SyncFileResponse: Sendable {
+        var data = Data()
+        var response: HTTPURLResponse?
+        var error: NKError = .success
     }
 
     /// Uses the device's sync configuration to scope JSON file access for this account.
@@ -78,12 +84,13 @@ public actor CloudClient: CloudFileService {
         try await download(path, root: root, to: destination, progress: progress)
     }
 
+    @discardableResult
     private func download(
         _ path: DAVPath,
         root: DAVRoot,
         to destination: URL,
         progress: (@Sendable (Double) -> Void)?
-    ) async throws {
+    ) async throws -> HTTPURLResponse? {
         let manager = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try manager.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -111,9 +118,14 @@ public actor CloudClient: CloudFileService {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         progress?(1)
+        return result.response?.response
     }
 
     public func readFile(at path: String) async throws -> Data {
+        try await readVersionedFile(at: path).data
+    }
+
+    public func readVersionedFile(at path: String) async throws -> VersionedData {
         let path = try syncJSONPath(path)
         let root = try authenticatedSession().root
         let folders = path.parent.ancestors
@@ -122,13 +134,15 @@ public actor CloudClient: CloudFileService {
         }
         do {
             if let syncFileTransport {
-                return try await syncFileTransport.read(path)
+                let result = try await syncFileTransport.read(path)
+                try NextcloudSupport.check(result.error, path: path.value)
+                return VersionedData(data: result.data, etag: result.response?.value(forHTTPHeaderField: "ETag"))
             }
             let folder = try makeTemporaryDirectory()
             defer { try? FileManager.default.removeItem(at: folder) }
             let file = folder.appending(path: "download")
-            try await download(path, root: root, to: file, progress: nil)
-            return try Data(contentsOf: file)
+            let response = try await download(path, root: root, to: file, progress: nil)
+            return VersionedData(data: try Data(contentsOf: file), etag: response?.value(forHTTPHeaderField: "ETag"))
         } catch CloudError.endToEndEncrypted(let folder) {
             // An explicit encryption error can identify an ancestor even during a file transfer.
             if folders.contains(where: { $0.value == folder }) { clearFolderCache() }
@@ -137,29 +151,58 @@ public actor CloudClient: CloudFileService {
     }
 
     public func writeFile(_ data: Data, to path: String) async throws {
+        _ = try await writeFile(data, to: path, condition: .always)
+    }
+
+    public func writeFile(_ data: Data, to path: String, condition: WriteCondition) async throws -> String? {
         let path = try syncJSONPath(path)
         let root = try authenticatedSession().root
         let folders = path.parent.ancestors
+        let canCreateParents: Bool
+        let headers: [String: String]
+        switch condition {
+        case .always:
+            canCreateParents = true
+            headers = [:]
+        case .ifMatch(let etag):
+            canCreateParents = false
+            headers = ["If-Match": etag]
+        case .ifAbsent:
+            canCreateParents = true
+            headers = ["If-None-Match": "*"]
+        }
         for attempt in 1...2 {
-            for folder in folders {
-                try await requireFolder(at: folder, root: root, createIfMissing: true)
+            do {
+                for folder in folders {
+                    try await requireFolder(at: folder, root: root, createIfMissing: canCreateParents)
+                }
+            } catch CloudError.notFound where !canCreateParents {
+                throw CloudError.preconditionFailed(path: path.value)
             }
 
-            let error = try await uploadSyncFile(data, at: path, root: root)
+            let result = try await uploadSyncFile(data, at: path, root: root, headers: headers)
             try Task.checkCancellation()
+            let status = result.response?.statusCode ?? result.error.errorCode
+            if status == 412 { throw CloudError.preconditionFailed(path: path.value) }
             // PUT can report a missing parent as 409 Conflict or 404 Not Found.
-            if error.errorCode == 409 || error.errorCode == 404 {
+            if status == 409 || status == 404 {
                 clearFolderCache()
+                guard canCreateParents else { throw CloudError.preconditionFailed(path: path.value) }
                 if attempt == 1 { continue }
             }
-            try NextcloudSupport.check(error, path: path.value)
-            return
+            try NextcloudSupport.check(result.error, path: path.value)
+            return result.response?.value(forHTTPHeaderField: "ETag")
+                ?? result.response?.value(forHTTPHeaderField: "OC-ETag")
         }
+        return nil
     }
 
-    private func uploadSyncFile(_ data: Data, at path: DAVPath, root: DAVRoot) async throws -> NKError {
+    private func uploadSyncFile(
+        _ data: Data, at path: DAVPath, root: DAVRoot, headers: [String: String]
+    ) async throws -> SyncFileResponse {
+        let options = NKRequestOptions(customHeader: headers)
         if let syncFileTransport {
-            return try await syncFileTransport.write(data, path)
+            return try await syncFileTransport.write(data, path, options)
         }
         let temporary = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: temporary) }
@@ -171,10 +214,11 @@ public actor CloudClient: CloudFileService {
                 fileNameLocalPath: file.path,
                 overwrite: true,
                 account: sessionID,
+                options: options,
                 taskHandler: task
             )
         }
-        return result.error
+        return SyncFileResponse(response: result.response?.response, error: result.error)
     }
 
     public func deleteItem(at path: String) async throws {
