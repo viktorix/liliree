@@ -159,8 +159,12 @@ private func progress(_ percent: Double) -> ReadingProgress {
         #expect(library.folders == ["/Comics"])
         #expect(try await phone.service.library() == nil)
 
-        // Online again: the server is known to have none, so this device publishes and joins.
+        // Online again isn't enough: absence is final only after a launch pull completes.
         await cloud.setFailure(nil)
+        await phone.applyLibraryFolders(to: library)
+        #expect(!SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account, folderPath: "/.liliree"))
+        // The next pull completes: the server is known to have none, so this device publishes and joins.
+        try await phone.service.pullOnLaunch()
         await phone.applyLibraryFolders(to: library)
         #expect(SyncDirectory(root: root.appending(path: "phone")).hasJoinedFolderSync(account, folderPath: "/.liliree"))
         #expect(try await phone.service.library()?.folders == ["/Comics"])
@@ -181,7 +185,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         await library.addFolder("/Books")
         let sync = MockProgressSyncService(library: SyncedLibrary(folders: ["/Comics"], updatedAt: .now))
         let outcome = await LibraryFolderSync.afterLaunch(
-            library: library, sync: sync, joined: directory.hasJoinedFolderSync(other, folderPath: "/.liliree"), syncFolder: "/.liliree") { true }
+            library: library, sync: sync, joined: directory.hasJoinedFolderSync(other, folderPath: "/.liliree"), syncFolder: "/.liliree") { .present }
         #expect(outcome.joined)
         #expect(library.folders == ["/Books", "/Comics"])
         #expect(try await sync.library()?.folders == ["/Books", "/Comics"])
@@ -213,6 +217,8 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let tabletLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "tablet-library"))
         await tabletLibrary.addFolder("/Comics")
         try await tablet.changeSyncFolder(to: "/Shared", libraryFolders: tabletLibrary.folders)
+        // As in the app: applied after the new folder's launch pull.
+        await tablet.launchPull?.value
         await tablet.applyLibraryFolders(to: tabletLibrary)
         await tablet.flush()
 
@@ -250,10 +256,10 @@ private func progress(_ percent: Double) -> ReadingProgress {
 
         try await phone.changeSyncFolder(to: "/Empty", libraryFolders: library.folders)
         await phone.launchPull?.value
-        #expect(await phone.serverHasFile("library.json") == false)
+        #expect(await phone.remoteState(of: .library) == .absent)
         await phone.applyLibraryFolders(to: library)
         await phone.flush()
-        #expect(await phone.serverHasFile("library.json") == true)
+        #expect(await phone.remoteState(of: .library) == .present)
         #expect(try await phone.service.library()?.folders == ["/Books"])
         let published = String(decoding: try await cloud.readFile(at: "/Empty/library.json"), as: UTF8.self)
         #expect(published.contains("/Books"))
@@ -265,7 +271,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         var edits = 0
         library.onFoldersEdited = { _ in edits += 1 }
         let sync = MockProgressSyncService(library: SyncedLibrary(folders: ["/Other/"], updatedAt: .now))
-        let outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: true, syncFolder: "/.liliree") { true }
+        let outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: true, syncFolder: "/.liliree") { .present }
         #expect(outcome == .init(joined: true, skipped: []))
         #expect(library.folders == ["/Other"])
         #expect(library.books.isEmpty)
@@ -279,15 +285,15 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let sync = MockProgressSyncService()
 
         // Can't tell (offline): this device's list could replace another device's. Leave it.
-        var outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: false, syncFolder: nil) { nil }
+        var outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: false, syncFolder: nil) { .unknown }
         #expect(!outcome.joined)
         #expect(try await sync.library() == nil)
         // The server has one this device couldn't read: leave it too.
-        outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: false, syncFolder: nil) { true }
+        outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: false, syncFolder: nil) { .present }
         #expect(!outcome.joined)
         #expect(try await sync.library() == nil)
 
-        outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: false, syncFolder: nil) { false }
+        outcome = await LibraryFolderSync.afterLaunch(library: library, sync: sync, joined: false, syncFolder: nil) { .absent }
         #expect(outcome.joined)
         #expect(try await sync.library()?.folders == ["/Books"])
         #expect(library.folders == ["/Books"])
@@ -301,16 +307,19 @@ private func progress(_ percent: Double) -> ReadingProgress {
         #expect(controller.configuration == nil)
     }
 
-    @Test func serverHasFileTellsYesNoAndDontKnow() async throws {
+    @Test func remoteStateComesFromTheEngine() async throws {
         let cloud = MockCloudFileService()
         let controller = makeController(cloud: cloud, root: root)
         await controller.setAccount(account, books: [])
-        #expect(await controller.serverHasFile("library.json") == false)
+        await controller.launchPull?.value
+        #expect(await controller.remoteState(of: .library) == .absent)
         await controller.saveEditedFolders(["/Books"])
         await controller.flush()
-        #expect(await controller.serverHasFile("library.json") == true)
-        await cloud.setFailure(.offline)
-        #expect(await controller.serverHasFile("library.json") == nil)
+        // This device wrote it.
+        #expect(await controller.remoteState(of: .library) == .present)
+        // Signed out there's no account engine to ask.
+        await controller.setAccount(nil, books: [])
+        #expect(await controller.remoteState(of: .library) == .unknown)
     }
 
     // MARK: Overlap with the sync folder

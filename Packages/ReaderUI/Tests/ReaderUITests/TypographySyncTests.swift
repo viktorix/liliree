@@ -11,10 +11,10 @@ import Testing
 
     final class Toggle {
         var on: Bool
-        var serverHasSettings: Bool?
-        init(on: Bool, serverHasSettings: Bool? = false) {
+        var remoteSettings: RemoteFileState
+        init(on: Bool, remoteSettings: RemoteFileState = .absent) {
             self.on = on
-            self.serverHasSettings = serverHasSettings
+            self.remoteSettings = remoteSettings
         }
     }
 
@@ -27,7 +27,7 @@ import Testing
             settings: settings, sync: sync,
             isEnabled: { toggle.on },
             setEnabled: { toggle.on = $0 },
-            serverHasSettings: { toggle.serverHasSettings }
+            remoteSettings: { toggle.remoteSettings }
         )
         settings.onUserChange = { typography.userChanged($0) }
         return typography
@@ -88,7 +88,7 @@ import Testing
         let settings = makeSettings()
         settings.preferences.font = .iowan
         let sync = MockProgressSyncService()
-        let toggle = Toggle(on: false, serverHasSettings: false)
+        let toggle = Toggle(on: false, remoteSettings: .absent)
         let typography = make(settings, sync, toggle)
         await typography.setOn(true)
         #expect(toggle.on)
@@ -99,7 +99,7 @@ import Testing
     @Test func turningOnWithDifferentServerSettingsAsks() async throws {
         let settings = makeSettings()
         let sync = MockProgressSyncService(settings: synced)
-        let toggle = Toggle(on: false, serverHasSettings: true)
+        let toggle = Toggle(on: false, remoteSettings: .present)
         let typography = make(settings, sync, toggle)
         await typography.setOn(true)
         // Nothing changes until the user answers.
@@ -112,7 +112,7 @@ import Testing
     @Test func usingSyncedSettingsAppliesThem() async throws {
         let settings = makeSettings()
         let sync = MockProgressSyncService(settings: synced)
-        let toggle = Toggle(on: false, serverHasSettings: true)
+        let toggle = Toggle(on: false, remoteSettings: .present)
         let typography = make(settings, sync, toggle)
         await typography.setOn(true)
         await typography.choose(useSynced: true)
@@ -124,7 +124,7 @@ import Testing
     @Test func keepingThisDevicesSettingsSavesThem() async throws {
         let settings = makeSettings()
         let sync = MockProgressSyncService(settings: synced)
-        let toggle = Toggle(on: false, serverHasSettings: true)
+        let toggle = Toggle(on: false, remoteSettings: .present)
         let typography = make(settings, sync, toggle)
         await typography.setOn(true)
         await typography.choose(useSynced: false)
@@ -136,7 +136,7 @@ import Testing
     @Test func cancellingLeavesBothSides() async throws {
         let settings = makeSettings()
         let sync = MockProgressSyncService(settings: synced)
-        let toggle = Toggle(on: false, serverHasSettings: true)
+        let toggle = Toggle(on: false, remoteSettings: .present)
         let typography = make(settings, sync, toggle)
         await typography.setOn(true)
         typography.cancelChoice()
@@ -148,7 +148,7 @@ import Testing
     @Test func sameSettingsTurnOnWithoutAsking() async {
         let settings = makeSettings()
         settings.applySynced(ReaderPreferences(synced))
-        let toggle = Toggle(on: false, serverHasSettings: true)
+        let toggle = Toggle(on: false, remoteSettings: .present)
         let typography = make(settings, MockProgressSyncService(settings: synced), toggle)
         await typography.setOn(true)
         #expect(toggle.on)
@@ -158,7 +158,7 @@ import Testing
     @Test func unknownServerStateStaysOff() async throws {
         let settings = makeSettings()
         let sync = MockProgressSyncService(settings: synced)
-        let toggle = Toggle(on: false, serverHasSettings: nil)
+        let toggle = Toggle(on: false, remoteSettings: .unknown)
         let typography = make(settings, sync, toggle)
         await typography.setOn(true)
         #expect(!toggle.on)
@@ -170,7 +170,7 @@ import Testing
         // The server has settings.json, but this device hasn't read it: a launch pull fills it in.
         let settings = makeSettings()
         let sync = MockProgressSyncService()
-        let toggle = Toggle(on: false, serverHasSettings: true)
+        let toggle = Toggle(on: false, remoteSettings: .present)
         let typography = make(settings, sync, toggle)
         await typography.setOn(true)
         #expect(!toggle.on)
