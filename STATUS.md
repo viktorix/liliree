@@ -70,6 +70,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 **Status:** In progress
 
 ### Core
+- Launch pull contract: `LaunchPullStatus`, `SharedSyncFile` and `RemoteFileState`; `ProgressSyncService` defaults return `.notRun` / `.unknown` so existing conformers compile. Only `.completed` establishes a current cache; other outcomes and `.unknown` cannot settle absence. CoreMocks supports independently configured status and per-file states. MobileBuildMCP simulator build and all 50 Core tests pass, including three new default/mock tests. Engine implementation and App adoption remain for the next two PRs.
 - Device identity and backward-compatible progress attribution. Shared `SyncedLibrary` and `SyncedReaderSettings` JSON models, with guards against replacing newer schemas.
 - New persisted fields or enum values require a schema version bump from the first TestFlight build onward. Before that first build, additive fields retain schema 1 because no app has shipped.
 - Sync safety contracts: versioned reads and conditional writes fail closed on unsupported providers; mock etags enforce conditions and support a racing-writer hook. Library/settings have optional save timestamps and nil-oldest comparisons.

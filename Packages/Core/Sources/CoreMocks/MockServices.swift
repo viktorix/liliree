@@ -50,6 +50,8 @@ public actor MockProgressSyncService: ProgressSyncService {
     private var overrides: [BookKey: MetadataOverride] = [:]
     private var sessionsByKey: [BookKey: [ReadingSession]] = [:]
     private var storedCollections: [BookCollection] = []
+    private var launchPullStatus: LaunchPullStatus
+    private var remoteFileStates: [SharedSyncFile: RemoteFileState]
 
     public var failure: CloudError?
 
@@ -59,7 +61,9 @@ public actor MockProgressSyncService: ProgressSyncService {
         remoteProgress: [BookKey: ReadingProgress] = [:],
         library: SyncedLibrary? = nil,
         settings: SyncedReaderSettings? = nil,
-        identities: [BookIdentity] = []
+        identities: [BookIdentity] = [],
+        launchPullStatus: LaunchPullStatus = .init(outcome: .notRun),
+        remoteFileStates: [SharedSyncFile: RemoteFileState] = [:]
     ) {
         for identity in identities {
             if let key = identity.key { identitiesByKey[key] = identity }
@@ -69,6 +73,8 @@ public actor MockProgressSyncService: ProgressSyncService {
         remoteProgressByKey = remoteProgress
         storedLibrary = library
         storedSettings = settings
+        self.launchPullStatus = launchPullStatus
+        self.remoteFileStates = remoteFileStates
     }
 
     /// A synced library, custom typography, and an iPad ahead on the sample EPUB.
@@ -214,6 +220,20 @@ public actor MockProgressSyncService: ProgressSyncService {
         if progress.isNewer(than: progressByKey[progress.bookKey]) {
             progressByKey[progress.bookKey] = progress
         }
+    }
+
+    /// Independently configured; pulls and saves do not infer or change this status.
+    public func setLastLaunchPull(_ status: LaunchPullStatus) { launchPullStatus = status }
+
+    /// Independently configured per file; unrelated files and launch status are unchanged.
+    public func setRemoteState(_ state: RemoteFileState, ofSharedFile name: SharedSyncFile) {
+        remoteFileStates[name] = state
+    }
+
+    public func lastLaunchPull() async -> LaunchPullStatus { launchPullStatus }
+
+    public func remoteState(ofSharedFile name: SharedSyncFile) async -> RemoteFileState {
+        remoteFileStates[name, default: .unknown]
     }
 
     public func pullOnLaunch() async throws {
