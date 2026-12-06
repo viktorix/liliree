@@ -135,20 +135,20 @@ extension SyncEngine {
 }
 
 extension SyncEngine {
-    func refillQuarantinedBookData() async throws {
+    func refillQuarantinedBookData(_ attempt: LaunchPullAttempt) async throws {
         let paths = localIssues.needsRefill
         let books = Set(paths.filter { $0.hasPrefix("stats/") || $0.hasPrefix("identities/") }.map {
             URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
         })
         var firstError: (any Error)?
         for key in books.sorted() where !localIssues.blocks("stats/\(key).json") {
-            do { _ = try await sessionsForSingleKey(BookKey(rawValue: key)) }
-            catch { if firstError == nil { firstError = error } }
+            do { _ = try await sessionsForSingleKey(BookKey(rawValue: key), launchAttempt: attempt) }
+            catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         for path in paths where path.hasPrefix("identities/") && !localIssues.blocks(path) {
             let key = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             if shared.identities?[key] == nil, let identity = cachedIdentity(key) {
-                do { try await register([identity]) } catch { if firstError == nil { firstError = error } }
+                do { try await register([identity]) } catch { attempt.record(error); if firstError == nil { firstError = error } }
             }
         }
         if let firstError { throw firstError }

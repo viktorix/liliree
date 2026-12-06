@@ -141,7 +141,7 @@ extension SyncEngine {
         return result.sorted { $0.startedAt < $1.startedAt }
     }
 
-    func sessionsForSingleKey(_ bookKey: BookKey) async throws -> [ReadingSession] {
+    func sessionsForSingleKey(_ bookKey: BookKey, launchAttempt: LaunchPullAttempt? = nil) async throws -> [ReadingSession] {
         let book = bookKey.rawValue
         try validateComponent(book)
         if localIssues.blocks("stats/\(book).json") { return cachedSessions(book) }
@@ -174,7 +174,10 @@ extension SyncEngine {
                 try persistShared(next, bookFile: "stats/" + book)
             }
             knownStatsBooks.insert(book)
-        } catch CloudError.offline { return cachedSessions(book) }
+        } catch CloudError.offline {
+            launchAttempt?.record(CloudError.offline)
+            return cachedSessions(book)
+        }
         return cachedSessions(book)
     }
 
@@ -239,23 +242,27 @@ extension SyncEngine {
         try persistShared(next)
     }
 
-    func pullSharedOnLaunch() async throws {
+    func pullSharedOnLaunch(_ attempt: LaunchPullAttempt) async throws {
+        attempt.rootRevisions = remoteStateRevisions
         let root: [CloudItem]
         do { root = try await storage.listFolder(at: configuration.folderPath) }
         catch CloudError.notFound { root = [] }
+        for (file, name) in Self.sharedFileNames {
+            attempt.rootStates[file] = root.contains { !$0.isFolder && $0.path == remotePath(name) } ? .present : .absent
+        }
         statsMayExist = root.contains { $0.isFolder && $0.path == remotePath("stats") }
         var firstError: (any Error)?
         for name in ["library.json", "settings.json", "collections.json"] {
             do { try await refreshRootFile(name, listing: root) }
-            catch { if firstError == nil { firstError = error } }
+            catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         // Write before listing devices so this launch can cache the new fingerprint.
-        do { try await heartbeat() } catch { if firstError == nil { firstError = error } }
-        do { try await refreshDevices() } catch { if firstError == nil { firstError = error } }
+        do { try await heartbeat() } catch { attempt.record(error); if firstError == nil { firstError = error } }
+        do { try await refreshDevices(attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
         for kind in ["markers", "metadata"] {
-            do { try await refreshPerBook(kind) } catch { if firstError == nil { firstError = error } }
+            do { try await refreshPerBook(kind, attempt: attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
-        do { try await refreshLinks() } catch { if firstError == nil { firstError = error } }
+        do { try await refreshLinks(attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
         if let firstError { throw firstError }
     }
 
@@ -317,7 +324,7 @@ extension SyncEngine {
         try persistShared(next)
     }
 
-    private func refreshDevices() async throws {
+    private func refreshDevices(_ attempt: LaunchPullAttempt) async throws {
         let files: [CloudItem]
         do { files = try await storage.listFolder(at: remotePath("devices")) }
         catch CloudError.notFound { files = [] }
@@ -345,12 +352,12 @@ extension SyncEngine {
                 next.deviceFiles?[id] = value
                 next.fingerprints[file.path] = fingerprint
                 try persistShared(next)
-            } catch { if firstError == nil { firstError = error } }
+            } catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
     }
 
-    private func refreshPerBook(_ kind: String) async throws {
+    private func refreshPerBook(_ kind: String, attempt: LaunchPullAttempt) async throws {
         let files: [CloudItem]
         do { files = try await storage.listFolder(at: remotePath(kind)) }
         catch CloudError.notFound { knownBookFolders.insert(kind); return }
@@ -390,7 +397,7 @@ extension SyncEngine {
                 }
                 next.fingerprints[file.path] = fingerprint
                 try persistShared(next, bookFile: kind + "/" + key)
-            } catch { if firstError == nil { firstError = error } }
+            } catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
         knownBookFolders.insert(kind)
@@ -433,7 +440,8 @@ extension SyncEngine {
     }
 
     private func pushLibrary() async throws {
-        try await retryConflicts { try await self.pushLibraryAttempt() }
+        do { try await retryConflicts { try await self.pushLibraryAttempt() } }
+        catch { setRemoteState(.unknown, for: .library); throw error }
     }
 
     private func pushLibraryAttempt() async throws {
@@ -486,7 +494,8 @@ extension SyncEngine {
     }
 
     private func pushSettings() async throws {
-        try await retryConflicts { try await self.pushSettingsAttempt() }
+        do { try await retryConflicts { try await self.pushSettingsAttempt() } }
+        catch { setRemoteState(.unknown, for: .settings); throw error }
     }
 
     private func pushSettingsAttempt() async throws {
@@ -512,7 +521,8 @@ extension SyncEngine {
     }
 
     private func pushCollections() async throws {
-        try await retryConflicts { try await self.pushCollectionsAttempt() }
+        do { try await retryConflicts { try await self.pushCollectionsAttempt() } }
+        catch { setRemoteState(.unknown, for: .collections); throw error }
     }
 
     private func pushCollectionsAttempt() async throws {
