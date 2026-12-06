@@ -90,6 +90,8 @@ public final class SyncController {
     @ObservationIgnored private var current: (any ProgressSyncService)?
     @ObservationIgnored private var transition: Task<Void, Never>?
     @ObservationIgnored private(set) var launchPull: Task<Void, Never>?
+    /// The account engine whose launch pull finished online in this session.
+    @ObservationIgnored private var currentCacheEngine: AnyObject?
 
     /// - Parameters:
     ///   - protectedDataAvailable: Whether the Keychain can be read. The ID is never read
@@ -266,14 +268,72 @@ public final class SyncController {
     // MARK: Lifecycle
 
     private func pullOnLaunch(_ engine: any ProgressSyncService) async {
+        // An offline pull returns normally, so the server is checked before and after: the cache
+        // counts as current only if both answered.
+        let reachableBefore = await serverReachable()
+        var pulled = false
         do {
             try await engine.pullOnLaunch()
+            pulled = true
         } catch {
             record(error)
+        }
+        if pulled, reachableBefore, await serverReachable(),
+           let accountEngine, accountEngine.engine as AnyObject === engine as AnyObject {
+            currentCacheEngine = engine as AnyObject
         }
         // Offline pulls return normally; the cached state is still the best answer to apply.
         if let accountEngine, accountEngine.engine as AnyObject === engine as AnyObject {
             accountPulls += 1
+        }
+    }
+
+    /// Whether the current engine's cache reflects the server: the account engine finished a
+    /// launch pull online in this session. Signed out, the signed-out engine never pulls, so its
+    /// local data is all there is: always current. Not when it only stands in for an account
+    /// whose engine couldn't start. `false` while no engine runs.
+    public var isCacheCurrent: Bool {
+        guard let current else { return false }
+        if let accountEngine, accountEngine.engine as AnyObject === current as AnyObject {
+            return currentCacheEngine === accountEngine.engine as AnyObject
+        }
+        guard case .some(.none) = target else { return false }
+        return localEngine.map { $0 as AnyObject === current as AnyObject } ?? false
+    }
+
+    /// Waits up to `timeout` for the cache to be current (see `isCacheCurrent`).
+    public func waitForCurrentCache(timeout: Duration) async -> Bool {
+        await Self.wait(timeout: timeout) { self.isCacheCurrent }
+    }
+
+    /// Where new keys wait for a re-link check: per account and sync folder, or the signed-out
+    /// store's own list. Waits up to `timeout` for an engine; `nil` if none starts.
+    public func relinkPendingFile(timeout: Duration) async -> URL? {
+        guard await Self.wait(timeout: timeout, until: { self.current != nil }), let device else { return nil }
+        if let accountEngine, accountEngine.engine as AnyObject === current as AnyObject {
+            return directory.relinkPendingFile(account: accountEngine.account, folderPath: accountEngine.configuration.folderPath)
+        }
+        return directory.signedOutRelinkPendingFile(device: device)
+    }
+
+    private static func wait(timeout: Duration, until condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while !condition() {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return true
+    }
+
+    private func serverReachable() async -> Bool {
+        guard let accountEngine else { return false }
+        do {
+            _ = try await storage(accountEngine.account, accountEngine.configuration).listFolder(at: accountEngine.configuration.folderPath)
+            return true
+        } catch CloudError.notFound {
+            return true
+        } catch {
+            return false
         }
     }
 
