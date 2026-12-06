@@ -90,8 +90,6 @@ public final class SyncController {
     @ObservationIgnored private var current: (any ProgressSyncService)?
     @ObservationIgnored private var transition: Task<Void, Never>?
     @ObservationIgnored private(set) var launchPull: Task<Void, Never>?
-    /// The account engine whose launch pull finished online in this session.
-    @ObservationIgnored private var currentCacheEngine: AnyObject?
 
     /// - Parameters:
     ///   - protectedDataAvailable: Whether the Keychain can be read. The ID is never read
@@ -268,34 +266,27 @@ public final class SyncController {
     // MARK: Lifecycle
 
     private func pullOnLaunch(_ engine: any ProgressSyncService) async {
-        // An offline pull returns normally, so the server is checked before and after: the cache
-        // counts as current only if both answered.
-        let reachableBefore = await serverReachable()
-        var pulled = false
         do {
             try await engine.pullOnLaunch()
-            pulled = true
         } catch {
             record(error)
         }
-        if pulled, reachableBefore, await serverReachable(),
-           let accountEngine, accountEngine.engine as AnyObject === engine as AnyObject {
-            currentCacheEngine = engine as AnyObject
-        }
         // Offline pulls return normally; the cached state is still the best answer to apply.
+        // Whether it's current is the engine's to say (`isCacheCurrent`).
         if let accountEngine, accountEngine.engine as AnyObject === engine as AnyObject {
             accountPulls += 1
         }
     }
 
-    /// Whether the current engine's cache reflects the server: the account engine finished a
-    /// launch pull online in this session. Signed out, the signed-out engine never pulls, so its
-    /// local data is all there is: always current. Not when it only stands in for an account
-    /// whose engine couldn't start. `false` while no engine runs.
-    public var isCacheCurrent: Bool {
+    /// Whether the current engine's cache reflects the server. For an account's engine: its last
+    /// launch pull `.completed` (every listing and read reached the server); `.offline`,
+    /// `.incomplete` and `.notRun` aren't current. Signed out, the signed-out engine never
+    /// pulls, so its local data is all there is: always current. Not when it only stands in for
+    /// an account whose engine couldn't start. `false` while no engine runs.
+    public func isCacheCurrent() async -> Bool {
         guard let current else { return false }
         if let accountEngine, accountEngine.engine as AnyObject === current as AnyObject {
-            return currentCacheEngine === accountEngine.engine as AnyObject
+            return await accountEngine.engine.lastLaunchPull().outcome == .completed
         }
         guard case .some(.none) = target else { return false }
         return localEngine.map { $0 as AnyObject === current as AnyObject } ?? false
@@ -303,7 +294,12 @@ public final class SyncController {
 
     /// Waits up to `timeout` for the cache to be current (see `isCacheCurrent`).
     public func waitForCurrentCache(timeout: Duration) async -> Bool {
-        await Self.wait(timeout: timeout) { self.isCacheCurrent }
+        let deadline = ContinuousClock.now + timeout
+        while !(await isCacheCurrent()) {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return true
     }
 
     /// Where new keys wait for a re-link check: per account and sync folder, or the signed-out
@@ -325,18 +321,6 @@ public final class SyncController {
         return true
     }
 
-    private func serverReachable() async -> Bool {
-        guard let accountEngine else { return false }
-        do {
-            _ = try await storage(accountEngine.account, accountEngine.configuration).listFolder(at: accountEngine.configuration.folderPath)
-            return true
-        } catch CloudError.notFound {
-            return true
-        } catch {
-            return false
-        }
-    }
-
     // MARK: Shared settings
 
     /// Applies the synced library folder list after a launch pull. The first time on this
@@ -349,7 +333,7 @@ public final class SyncController {
         let outcome = await LibraryFolderSync.afterLaunch(
             library: library, sync: accountEngine.engine, joined: joined,
             syncFolder: accountEngine.configuration.folderPath
-        ) { await self.serverHasFile("library.json") }
+        ) { await self.remoteState(of: .library) }
         // Not saved: the next launch merges again, which only adds folders.
         if outcome.joined, !joined { try? directory.markJoinedFolderSync(account, folderPath: folder) }
         skippedFolders = outcome.skipped
@@ -364,20 +348,15 @@ public final class SyncController {
         await LibraryFolderSync.saveEdited(folders, to: engine)
     }
 
-    /// Whether the sync folder on the server has a file, such as `library.json`. `nil` if that
-    /// can't be told (offline, signed out, a server problem): callers then leave both sides alone.
-    public func serverHasFile(_ name: String) async -> Bool? {
-        guard let accountEngine else { return nil }
-        let folder = accountEngine.configuration.folderPath
-        do {
-            let storage = try storage(accountEngine.account, accountEngine.configuration)
-            let items = try await storage.listFolder(at: folder)
-            return items.contains { $0.path == folder + "/" + name }
-        } catch CloudError.notFound {
-            return false
-        } catch {
-            return nil
-        }
+    /// Whether a shared sync file is on the server, as the account's engine saw it in its last
+    /// completed launch pull (or wrote it since). `.unknown` while signed out, before a completed
+    /// pull, or after a failed write: callers then leave both sides alone.
+    public func remoteState(of file: SharedSyncFile) async -> RemoteFileState {
+        guard let accountEngine else { return .unknown }
+        let state = await accountEngine.engine.remoteState(ofSharedFile: file)
+        // "Absent" decides to publish over whatever another device has: only with a completed pull.
+        if state == .absent, await accountEngine.engine.lastLaunchPull().outcome != .completed { return .unknown }
+        return state
     }
 
     /// Turns typography sync on or off for this device and account. Stored on this device only.

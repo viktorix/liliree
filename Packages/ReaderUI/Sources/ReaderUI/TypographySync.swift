@@ -34,8 +34,9 @@ extension ReaderPreferences {
 /// - **On:** after each launch pull, the synced settings are used; each change the user makes
 ///   is saved.
 /// - **Turning it on:** if the server already has settings that differ from this device's,
-///   the user chooses which to keep. Neither side is overwritten without asking. If the server
-///   can't be checked, the toggle stays off.
+///   the user chooses which to keep. Neither side is overwritten without asking. If the engine
+///   can't say whether the server has `settings.json` (no completed launch pull), the toggle
+///   stays off.
 @MainActor
 @Observable
 public final class TypographySync {
@@ -49,24 +50,25 @@ public final class TypographySync {
     @ObservationIgnored private let sync: any ProgressSyncService
     @ObservationIgnored private let isEnabled: @MainActor () -> Bool
     @ObservationIgnored private let setEnabled: @MainActor (Bool) throws -> Void
-    @ObservationIgnored private let serverHasSettings: @MainActor () async -> Bool?
+    @ObservationIgnored private let remoteSettings: @MainActor () async -> RemoteFileState
 
     /// - Parameters:
     ///   - isEnabled: Whether typography sync is on for this device and account (false when signed out).
     ///   - setEnabled: Stores the toggle on this device.
-    ///   - serverHasSettings: Whether the sync folder has `settings.json`; `nil` if that can't be told.
+    ///   - remoteSettings: Whether the sync folder has `settings.json`, from the engine's last
+    ///     completed launch pull. `.unknown` keeps the toggle off.
     public init(
         settings: ReaderSettings,
         sync: any ProgressSyncService,
         isEnabled: @escaping @MainActor () -> Bool,
         setEnabled: @escaping @MainActor (Bool) throws -> Void,
-        serverHasSettings: @escaping @MainActor () async -> Bool?
+        remoteSettings: @escaping @MainActor () async -> RemoteFileState
     ) {
         self.settings = settings
         self.sync = sync
         self.isEnabled = isEnabled
         self.setEnabled = setEnabled
-        self.serverHasSettings = serverHasSettings
+        self.remoteSettings = remoteSettings
     }
 
     /// After a launch pull: uses the synced settings, if typography sync is on.
@@ -93,14 +95,14 @@ public final class TypographySync {
         guard !isEnabled() else { return }
         isWorking = true
         defer { isWorking = false }
-        switch await serverHasSettings() {
-        case .none:
-            message = String(localized: "Couldn't reach your server. Try again when you're online.", bundle: .module)
-        case .some(false):
+        switch await remoteSettings() {
+        case .unknown:
+            message = String(localized: "Couldn't check your server yet. Try again when you're online.", bundle: .module)
+        case .absent:
             // Nothing to overwrite: this device's settings become the synced ones.
             guard store(true) else { return }
             try? await sync.save(settings.preferences.synced)
-        case .some(true):
+        case .present:
             var synced = (try? await sync.settings()) ?? nil
             if synced == nil {
                 // On the server but not read yet: read it before deciding anything.

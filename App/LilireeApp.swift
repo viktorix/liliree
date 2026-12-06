@@ -39,7 +39,7 @@ struct LilireeApp: App {
             sync: sync.service,
             isEnabled: { sync.configuration?.syncTypography ?? false },
             setEnabled: { try sync.setSyncTypography($0) },
-            serverHasSettings: { await sync.serverHasFile("settings.json") }
+            remoteSettings: { await sync.remoteState(of: .settings) }
         )
         readerSettings.onUserChange = { typography.userChanged($0) }
         let relink = RelinkCoordinator(

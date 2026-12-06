@@ -345,7 +345,7 @@ final class RelinkEnvironment {
         await controller.setAccount(relinkAccount, books: [])
         await controller.launchPull?.value
         #expect(controller.accountPulls == 1)
-        #expect(!controller.isCacheCurrent)
+        #expect(await controller.isCacheCurrent() == false)
         let relink = RelinkCoordinator(
             sync: controller.service,
             cacheIsCurrent: { await controller.waitForCurrentCache(timeout: $0) },
@@ -361,14 +361,14 @@ final class RelinkEnvironment {
         let controller = makeController(cloud: MockCloudFileService(includeSampleLibrary: false))
         await controller.setAccount(relinkAccount, books: [])
         await controller.launchPull?.value
-        #expect(controller.isCacheCurrent)
+        #expect(await controller.isCacheCurrent())
         #expect(await controller.waitForCurrentCache(timeout: .zero))
     }
 
     @Test func signedOutNoMatchesSettles() async throws {
         let controller = makeController(cloud: MockCloudFileService(includeSampleLibrary: false))
         await controller.setAccount(nil, books: [])
-        #expect(controller.isCacheCurrent)
+        #expect(await controller.isCacheCurrent())
         let relink = RelinkCoordinator(
             sync: controller.service,
             cacheIsCurrent: { await controller.waitForCurrentCache(timeout: $0) },
@@ -384,7 +384,7 @@ final class RelinkEnvironment {
         struct Broken: Error {}
         let controller = makeController(cloud: MockCloudFileService(includeSampleLibrary: false), storage: { _, _ in throw Broken() })
         await controller.setAccount(relinkAccount, books: [])
-        #expect(!controller.isCacheCurrent)
+        #expect(await controller.isCacheCurrent() == false)
     }
 
     func makeController(cloud: MockCloudFileService, storage: SyncStorageFactory? = nil) -> SyncController {

@@ -60,6 +60,16 @@ public actor SyncServiceProxy: ProgressSyncService {
     public func progress(for bookKey: BookKey) async throws -> ReadingProgress? { try await service.progress(for: bookKey) }
     public func save(_ progress: ReadingProgress) async throws { log(progress.bookKey); try await service.save(progress) }
     public func pullOnLaunch() async throws { try await service.pullOnLaunch() }
+    /// What the current engine knows; `.notRun` while none runs or it's being replaced. Doesn't wait.
+    public func lastLaunchPull() async -> LaunchPullStatus {
+        guard let current else { return LaunchPullStatus(outcome: .notRun) }
+        return await current.lastLaunchPull()
+    }
+    /// What the current engine knows; `.unknown` while none runs or it's being replaced. Doesn't wait.
+    public func remoteState(ofSharedFile name: SharedSyncFile) async -> RemoteFileState {
+        guard let current else { return .unknown }
+        return await current.remoteState(ofSharedFile: name)
+    }
     public func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? { try await service.pullOnOpen(for: bookKey) }
     public func flush() async throws { try await service.flush() }
     public func library() async throws -> SyncedLibrary? { try await service.library() }
@@ -79,7 +89,8 @@ public actor SyncServiceProxy: ProgressSyncService {
 }
 
 /// Stands in when no engine could be created (the device ID couldn't be read).
-/// Reads find nothing and saves fail, so nothing pretends to be saved.
+/// Reads find nothing and saves fail, so nothing pretends to be saved. Its launch pull status
+/// and remote file states are Core's defaults: `.notRun` and `.unknown`.
 struct UnavailableSyncService: ProgressSyncService {
     struct Unavailable: Error {}
 
