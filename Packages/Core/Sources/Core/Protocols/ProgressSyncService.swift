@@ -39,6 +39,15 @@ public protocol ProgressSyncService: Sendable {
     /// Refreshes synced state on launch. Remote progress can seed books without a local resume position.
     func pullOnLaunch() async throws
 
+    /// What the engine knows about its last launch pull. Only `.completed` means the
+    /// cache matches the server as of `finishedAt`; all other outcomes mean callers
+    /// must not treat absence as final. Defaults to `.notRun` with no finish date.
+    func lastLaunchPull() async -> LaunchPullStatus
+
+    /// Server existence as of the last completed launch pull. `.unknown` means callers
+    /// must not treat absence as final. Defaults to `.unknown`.
+    func remoteState(ofSharedFile name: SharedSyncFile) async -> RemoteFileState
+
     /// Refreshes one book before opening it. Prompts when a position from another device is newer and further ahead.
     /// A missing remote device ID counts as another device. An ID equal to the local device ID counts as this device.
     /// A prompt leaves the local position in place until the user accepts. With no local position, restores
@@ -101,5 +110,15 @@ public struct RelinkCandidate: Hashable, Sendable {
         self.fileName = fileName
         self.match = match
         self.progress = progress
+    }
+}
+
+public extension ProgressSyncService {
+    func lastLaunchPull() async -> LaunchPullStatus {
+        LaunchPullStatus(outcome: .notRun)
+    }
+
+    func remoteState(ofSharedFile name: SharedSyncFile) async -> RemoteFileState {
+        .unknown
     }
 }
