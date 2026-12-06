@@ -340,6 +340,15 @@ actor RecordingStorage: CloudFileService {
     var writes: [String] = []
     var progressReads: [String] { reads.filter { $0.contains("/progress/") } }
     var progressLists: [String] { lists.filter { $0.hasSuffix("/progress") } }
+    // One-shot failures let a connection drop and recover inside a single launch.
+    enum Operation: Hashable, Sendable { case list, read, write }
+    private var failures: [Operation: [String: CloudError]] = [:]
+    func failNext(_ operation: Operation, at path: String, with error: CloudError) {
+        failures[operation, default: [:]][path] = error
+    }
+    private func checkFailure(_ operation: Operation, at path: String) throws {
+        if let error = failures[operation]?.removeValue(forKey: path) { throw error }
+    }
     private var shouldPause = false
     private var paused: CheckedContinuation<Void, Never>?
     private var observer: CheckedContinuation<Void, Never>?
@@ -364,6 +373,7 @@ actor RecordingStorage: CloudFileService {
     func resumeWrite() { paused?.resume(); paused = nil }
     func listFolder(at path: String) async throws -> [CloudItem] {
         lists.append(path)
+        try checkFailure(.list, at: path)
         return try await mock.listFolder(at: path).map { item in
             var item = item
             if listingMode != .normal { item.etag = nil }
@@ -374,6 +384,7 @@ actor RecordingStorage: CloudFileService {
     }
     func readFile(at path: String) async throws -> Data {
         reads.append(path)
+        try checkFailure(.read, at: path)
         let bytes = try await mock.readFile(at: path)
         if pauseReadPath == path {
             pauseReadPath = nil
@@ -392,6 +403,7 @@ actor RecordingStorage: CloudFileService {
     func setOmitEtags() { omitEtags = true }
     func readVersionedFile(at path: String) async throws -> VersionedData {
         reads.append(path)
+        try checkFailure(.read, at: path)
         var value = try await mock.readVersionedFile(at: path)
         if omitEtags { value.etag = nil }
         if pauseReadPath == path {
@@ -406,6 +418,7 @@ actor RecordingStorage: CloudFileService {
     }
     func writeFile(_ data: Data, to path: String, condition: WriteCondition) async throws -> String? {
         conditions.append(condition)
+        try checkFailure(.write, at: path)
         if let writeFailure { throw writeFailure }
         writes.append(path)
         if shouldPause {

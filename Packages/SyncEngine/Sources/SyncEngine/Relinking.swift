@@ -106,7 +106,7 @@ extension SyncEngine {
         LinkReconciliation.linkedKeys(key, shared: shared)
     }
 
-    func refreshLinks() async throws {
+    func refreshLinks(_ attempt: LaunchPullAttempt) async throws {
         let files: [CloudItem]
         do { files = try await storage.listFolder(at: remotePath("links")) }
         catch CloudError.notFound { knownBookFolders.insert("links"); return }
@@ -135,6 +135,7 @@ extension SyncEngine {
                 try persistShared(next, bookFile: "links/" + key)
                 invalidRemoteLinkKeys.remove(key)
             } catch {
+                attempt.record(error)
                 invalidRemoteLinkKeys.insert(key)
                 // Preserve the cached link and bytes; force another read on the next launch.
                 shared.fingerprints[file.path] = nil

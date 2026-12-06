@@ -25,6 +25,10 @@ public actor SyncEngine: ProgressSyncService {
     var quarantineMoveFailures: Set<String>
     var invalidRemoteLinkKeys = Set<String>()
     var shared: SharedState
+    var launchPullStatus = LaunchPullStatus(outcome: .notRun)
+    var remoteFileStates: [SharedSyncFile: RemoteFileState] = [:]
+    var remoteStateRevisions: [SharedSyncFile: UUID] = [:]
+    var activeRootWrites: [SharedSyncFile: Int] = [:]
     private var flushTask: Task<Void, any Error>?
 
     /// Flush callers within this two-second window share one awaited push. This is a
@@ -182,6 +186,7 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     public func pullOnLaunch() async throws {
+        let attempt = LaunchPullAttempt()
         reloadUnreadableLocalFiles()
         knownBookFolders = []
         knownStatsBooks = []
@@ -190,21 +195,32 @@ public actor SyncEngine: ProgressSyncService {
         var firstError: (any Error)?
         var offline = false
         var sharedPullCompleted = false
-        do { try await pullProgressOnLaunch() }
-        catch CloudError.offline { offline = true }
-        catch { firstError = error }
+        do { try await pullProgressOnLaunch(attempt) }
+        catch CloudError.offline { attempt.record(CloudError.offline); offline = true }
+        catch { attempt.record(error); firstError = error }
         if !offline {
-            do { try await pullSharedOnLaunch(); sharedPullCompleted = true }
-            catch CloudError.offline { /* Reconcile cached links even when offline. */ }
-            catch { if firstError == nil { firstError = error } }
+            do { try await pullSharedOnLaunch(attempt); sharedPullCompleted = true }
+            catch CloudError.offline { attempt.record(CloudError.offline) }
+            catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
-        do { try await refillQuarantinedBookData() } catch { if firstError == nil { firstError = error } }
-        do { try reconcileLinks() } catch { if firstError == nil { firstError = error } }
+        do { try await refillQuarantinedBookData(attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
+        do { try reconcileLinks() } catch { attempt.record(error); if firstError == nil { firstError = error } }
         completeLocalRefills(sharedPullCompleted: sharedPullCompleted)
+        if !localIssues.unreadable.isEmpty || !localIssues.failedLinks.isEmpty || !localIssues.failedCopies.isEmpty {
+            attempt.record(SyncEngineError.unreadableLocalFile("launch pull"))
+        }
+        if attempt.outcome == .completed {
+            for (file, state) in attempt.rootStates
+            where remoteStateRevisions[file] == attempt.rootRevisions[file]
+                && activeRootWrites[file, default: 0] == 0 {
+                remoteFileStates[file] = state
+            }
+        }
+        launchPullStatus = LaunchPullStatus(outcome: attempt.outcome, finishedAt: .now)
         if let firstError { throw firstError }
     }
 
-    private func pullProgressOnLaunch() async throws {
+    private func pullProgressOnLaunch(_ attempt: LaunchPullAttempt) async throws {
         let items: [CloudItem]
         do { items = try await storage.listFolder(at: remotePath("progress")) }
         catch CloudError.notFound {
@@ -240,10 +256,11 @@ public actor SyncEngine: ProgressSyncService {
                 if record.local == nil { record.local = remote.value }
                 try persist(record, for: key)
             } catch CloudError.offline {
+                attempt.record(CloudError.offline)
                 if let firstError { throw firstError }
                 throw CloudError.offline
             }
-            catch { if firstError == nil { firstError = error } }
+            catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
         knownBookFolders.insert("progress")

@@ -30,7 +30,19 @@ extension SyncEngine {
                 condition = .always
             }
         } else { condition = .ifAbsent }
+        let file = sharedFile(at: path)
+        if let file {
+            setRemoteState(.unknown, for: file)
+            activeRootWrites[file, default: 0] += 1
+        }
+        defer {
+            if let file {
+                activeRootWrites[file, default: 0] -= 1
+                remoteStateRevisions[file] = UUID()
+            }
+        }
         let etag = try await storage.writeFile(bytes, to: path, condition: condition)
+        if let file { setRemoteState(.present, for: file) }
         return FileFingerprint(etag: etag)
     }
 

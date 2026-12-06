@@ -26,6 +26,35 @@ existing positions stay in place for the resume prompt on open. Accepting a prom
 means saving the selected remote position with a fresh timestamp. Declining does
 not persist a dismissal. Same-device positions do not prompt.
 
+After awaiting `pullOnLaunch()`, ask `lastLaunchPull()` whether this engine's last
+launch pull completed. Returning normally alone does not establish that the cache
+is current. `.completed` is the only outcome that means the cache matches the
+server as of `finishedAt`. Every other outcome means callers must not treat absence
+as final. The status starts at `.notRun` with a nil finish date, lives only in
+memory, and records a finish date on both normal and throwing returns.
+
+Completion covers the progress listing and its triggered reads; the root listing
+and library/settings/collections reads; the device heartbeat (versioned read and
+write, or its throttle decision); and the `devices/`, `markers/`, `metadata/` and
+`links/` listings and triggered reads. Fingerprint hits and server-confirmed
+missing paths count as successful steps. Any offline error makes the outcome
+`.offline`, even after another error or if connectivity recovers before return.
+Other failures make it `.incomplete`, including isolated unreadable links and
+blocked local files. Quarantine refill reads and link reconciliation also count
+when needed. Existing error behavior remains: offline is handled normally,
+independent link failures are isolated, and other errors still throw.
+
+`remoteState(ofSharedFile:)` reports `.present` or `.absent` from the root listing
+of the last **completed** launch pull. Before one completes, every file is
+`.unknown`. Failed pulls never publish their partial listings; an earlier completed
+listing remains the source of file states, so use `lastLaunchPull()` to establish
+whether the latest pull was current. Cached values and queued local saves do not
+prove server presence. A successful shared-file PUT sets that file to `.present`;
+an in-flight or failed upload (including a failed read before writing) makes it
+`.unknown`. Each file is independent. A concurrent upload's answer cannot be
+replaced by an earlier root listing. These answers are also memory-only and add no
+network requests. A write alone never changes the launch pull status.
+
 Await `flush()` on pause, background, and close (with the App's background execution
 time if needed). Calls share a **two-second bounded coalescing window**, including
 its awaited upload; repeated calls do not reset the deadline. `flush`, `pullOnLaunch`, and `pullOnOpen` treat offline as normal: pulls

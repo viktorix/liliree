@@ -125,6 +125,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Cross-device setup and device verification are pending.
 
 ### SyncEngine
+- Launch pull status implements Core #45: each engine starts `.notRun`; all launch listings/reads, heartbeat/throttle, quarantine refills and link reconciliation contribute to `.completed` / `.offline` / `.incomplete`, with any offline error taking precedence and `finishedAt` set on return. Shared file states publish only completed root listings; successful writes report `.present`, in-flight/failed uploads report `.unknown`, and concurrent writes cannot be overwritten by an earlier listing. All status stays in memory. README documents the contract. MobileBuildMCP simulator build and all 109 SyncEngine tests pass, including 11 new launch status tests with failures at all 16 launch operations, restart/throttle, per-file write and concurrency coverage. App adoption remains for PR 3 after this merges.
 - PR A merged in #31: durable local-first progress, offline pulls/flushes, schema-guarded uploads, resume prompts and confirmed imports.
 - PR B: per-device launch heartbeats, explicit settings saves, whole-list collections, marker tombstones, metadata last write wins and additive per-device stats.
 - All shared saves persist and queue despite newer remote schemas; upload guards retain pending work. Collections advance the list save timestamp by at least one millisecond so deletions sync.
