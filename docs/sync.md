@@ -173,13 +173,41 @@ arrive during a launch refresh wait for it to finish. A failed retry preserves
 earlier successful reads. The App should read the new outcome before applying
 shared state or settling a pending re-link check.
 
+#### When the App retries
+
+A launch pull that wasn't `.completed` (offline, incomplete, or not run yet) would
+otherwise keep the App cautious until the next launch. The App calls
+`retryLaunchPull()` on the account's engine when its last pull isn't `.completed`:
+
+- **Back in the foreground.** Not at launch, which already pulls.
+- **When the network comes back.** The path turns satisfied after it wasn't. Repeated
+  satisfied updates don't count.
+- **When you turn on Sync Typography** and the server state is `.unknown`. The App
+  waits up to 3 seconds, as opening a book does, then checks again.
+
+Limits:
+
+- It never retries signed out, or with the signed-out engine standing in for an
+  account whose engine couldn't start.
+- Only one retry from the App runs at a time. Later requests join it.
+- Automatic retries (foreground or network) run at most once every 30 seconds. The
+  Sync Typography retry doesn't count toward that limit.
+- Errors go to the Settings status line, as the launch pull's do. A retry never shows
+  an alert.
+
+A retry that ends `.completed` on the engine that's still the account's engine runs
+the same steps as the launch pull, through the same code. Those steps are the folder
+list, typography and pending re-link checks. If the sync folder or account changed
+while it ran, its result applies nothing, because the new engine has its own pull.
+A retry that doesn't complete settles nothing and publishes nothing.
+
 Reading stats normally stay on demand: `sessions(for:)` lists the book's stats
 folder and reads each device file. Quarantined stats and identities can add recovery
 reads during launch. See [request counts](#13-request-counts).
 
 ### Library folders and typography
 
-After each launch pull (when the account's engine starts):
+After each launch pull (when the account's engine starts), and after each retry of it that completes (see [When the App retries](#when-the-app-retries)):
 
 - **Library folders, the first sync on a device:** nothing set up on this device is lost because another device synced first. Each device remembers, per account and sync folder, whether it has joined that folder's list (`Sync/<account hash>/<folder hash>/folder-sync.json`). Each sync folder has its own `library.json`, so changing the sync folder is a first sync there: it merges with that folder's list, or publishes this device's list if it has none. A flag from an earlier build, kept per account, counts for the sync folder configured when it's first read.
   - The server has a list: this device uses the union of its own folders and the synced ones, and saves that union so the other devices get its folders too.
@@ -189,7 +217,7 @@ After each launch pull (when the account's engine starts):
 - **Library folders, after joining:** the folder list from `library()` wins, including removals. Removing a folder removes its books from the library on this device and deletes this device's downloaded copies of them. The books stay on the server, and reading positions are in sync, not in those files. Applying the synced list is never saved back. Adding or removing a folder saves the new list.
 - **A synced folder that is this device's sync folder or inside it** (another device chose it before these rules) is skipped on this device and stays in the synced list. Settings shows: "The library folder <path> isn't used on this device because it's the sync folder or inside it." Nothing is saved back.
 - **Typography, when "Sync Typography" is on:** the synced settings are applied, and every change the user makes is saved. When it's off, `settings.json` is neither read nor written.
-- **Turning "Sync Typography" on:** with no `settings.json` on the server, this device's settings become the synced ones. With synced settings that differ, the user chooses: "Use your synced reading settings, or keep this device's?" Cancel leaves both sides as they were. Whether the server has `settings.json` comes from the engine (`remoteState(ofSharedFile: .settings)`). If that's `.unknown`, or the file can't be read yet, the toggle stays off with a short message.
+- **Turning "Sync Typography" on:** with no `settings.json` on the server, this device's settings become the synced ones. With synced settings that differ, the user chooses: "Use your synced reading settings, or keep this device's?" Cancel leaves both sides as they were. Whether the server has `settings.json` comes from the engine (`remoteState(ofSharedFile: .settings)`). If that's `.unknown`, the App retries the launch pull once and waits up to 3 seconds for it. If the state is still `.unknown`, or the file can't be read yet, the toggle stays off with a short message: "Couldn't check your server yet. Try again when you're online."
 
 ### Opening a book
 
@@ -340,7 +368,7 @@ Otherwise, with candidates, the App asks, with one row per candidate ("Continue 
 
 1. You open a book on a new device, or while the pull is slow or offline. The download gives it a new key, and the check finds no candidates yet. The key stays pending.
 2. Opening waits up to 3 seconds for the pull (as `pullOnOpen` does), then checks again. If the pull still hasn't finished, the book opens without asking, and the key stays pending.
-3. When the next launch pull finishes, pending keys are checked again in the background. A successful lookup with no candidates settles the key once the server checks are complete. A unique strong match continues automatically only if the new key still has no synced data. Anything else waits for the question at the next open.
+3. When the next launch pull finishes, or a retry of it completes (back in the foreground or online again), pending keys are checked again in the background. A successful lookup with no candidates settles the key once the server checks are complete. A unique strong match continues automatically only if the new key still has no synced data. Anything else waits for the question at the next open.
 4. If you read the book in the meantime, the new key has data, so it never continues automatically. The next open asks, and you choose between where you are now (Start Fresh) and the earlier copy.
 
 Signed out, the same rules run against the signed-out engine. It never pulls, so its local candidates are final: only this device's earlier copies can match. Its `hasSyncedData` stays conservative without a launch scan, so matches there ask rather than continue automatically. When an account's engine couldn't start and the signed-out engine stands in, its results aren't final for that account.
@@ -551,6 +579,7 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | Settings use save time rather than upload order and only explicit saves queue writes | `SafetyTests.sharedRaceAdoptsNewerWinner`; `SharedStateTests.settingsWriteOnlyOnSaveRegardlessOfTypographyToggle` |
 | Typography gating belongs to the App; engine does not enforce the toggle | `SharedStateTests.settingsWriteOnlyOnSaveRegardlessOfTypographyToggle`; `ReaderUITests.TypographySyncTests.offNeitherReadsNorWrites`; `ReaderUITests.TypographySyncTests.onAppliesAfterLaunchAndSavesChanges`; `ReaderUITests.TypographySyncTests.turningOffStopsSaving`; `ReaderUITests.TypographySyncTests.appliedSettingsAreNotSavedBack` |
 | Typography maps to `settings.json` with the same raw values | `ReaderUITests.TypographySyncTests.mappingKeepsEveryValue` |
+| Turning typography sync on with an unknown server state retries the launch pull once; still unknown, it stays off | `ReaderUITests.TypographySyncTests.aRetryThatFindsServerSettingsReadsThem`; `ReaderUITests.TypographySyncTests.aRetryThatFindsNoServerSettingsPublishesThisDevices`; `ReaderUITests.TypographySyncTests.aRetryThatStaysOfflineLeavesItOff`; `ReaderUITests.TypographySyncTests.aKnownServerStateDoesntRetry`; `LibraryUITests.LaunchPullRetryTests.theTypographyWaitEndsAfterItsLimit` |
 | Turning typography sync on never overwrites either side without asking | `ReaderUITests.TypographySyncTests.turningOnWithNothingOnTheServerSyncsThisDevice`; `ReaderUITests.TypographySyncTests.turningOnWithDifferentServerSettingsAsks`; `ReaderUITests.TypographySyncTests.usingSyncedSettingsAppliesThem`; `ReaderUITests.TypographySyncTests.keepingThisDevicesSettingsSavesThem`; `ReaderUITests.TypographySyncTests.cancellingLeavesBothSides`; `ReaderUITests.TypographySyncTests.sameSettingsTurnOnWithoutAsking`; `ReaderUITests.TypographySyncTests.unknownServerStateStaysOff`; `ReaderUITests.TypographySyncTests.serverFileNotReadYetIsReadBeforeDeciding` |
 | The first sync on a device merges its folders with the synced list and saves the union; no downloads are deleted | `LibraryUITests.LibraryFolderSyncTests.firstSyncMergesThisDevicesFoldersWithTheSyncedList`; `LibraryUITests.LibraryFolderSyncTests.joinedStateIsPerAccount` |
 | The joined state is per sync folder: changing the sync folder merges with that folder's list, or publishes into an empty one; an earlier per-account flag migrates to the current folder | `LibraryUITests.LibraryFolderSyncTests.changingTheSyncFolderMergesWithThatFoldersList`; `LibraryUITests.LibraryFolderSyncTests.changingToAnEmptySyncFolderPublishesThisDevicesFolders`; `LibraryUITests.LibraryFolderSyncTests.existingAccountFlagMigratesToTheCurrentFolder` |
@@ -580,6 +609,14 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | "No candidates" settles only with a current cache; pending keys are checked again after the next pull | `LibraryUITests.RelinkTests.noMatchesBeforeTheLaunchPullStaysPending`; `LibraryUITests.RelinkTests.pendingKeyIsRecheckedAfterThePullAndAutoContinuesWhenStillEmpty`; `LibraryUITests.RelinkTests.readingBeforeThePullFinishesMakesTheNextOpenAsk` |
 | Only a `.completed` launch pull makes the cache current; `.offline`, `.incomplete` and `.notRun` settle no re-link key and publish no folder list; signed out, local results are final; a stand-in engine isn't | `LibraryUITests.LaunchPullStatusTests.aPullThatDidntCompleteSettlesNothingAndPublishesNothing`; `LibraryUITests.LaunchPullStatusTests.aCompletedPullSettlesNoMatches`; `LibraryUITests.LaunchPullStatusTests.anOfflinePullOnTheRealEngineSettlesNothingAndPublishesNothing`; `LibraryUITests.LaunchPullStatusTests.aServerErrorDuringThePullOnTheRealEngineIsIncomplete`; `LibraryUITests.LaunchPullStatusTests.signedOutResultsAreFinalWithoutAPull`; `LibraryUITests.RelinkTests.offlinePullDoesNotSettleNoMatches`; `LibraryUITests.RelinkTests.onlinePullMakesTheCacheCurrent`; `LibraryUITests.RelinkTests.signedOutNoMatchesSettles`; `LibraryUITests.RelinkTests.aFallbackEngineIsNotACurrentCache` |
 | The App's sync service forwards launch pull status and remote file state, answering `.notRun` / `.unknown` at once while no engine runs | `LibraryUITests.LaunchPullStatusTests.theProxyForwardsAndDoesntWaitWithoutAnEngine` |
+| The App's sync service forwards retries, doing nothing while no engine runs; the stand-in for no engine keeps Core's default | `LibraryUITests.LaunchPullRetryTests.theProxyForwardsRetriesAndDoesntWaitWithoutAnEngine` |
+| A retry that completes publishes the folder list and settles pending keys with no candidates, through the launch pull's steps | `LibraryUITests.LaunchPullRetryTests.aForegroundRetryThatCompletesPublishesAndSettles`; `LibraryUITests.LaunchPullRetryTests.anOfflineLaunchOnTheRealEnginePublishesAfterTheServerComesBack` |
+| A retry that doesn't complete settles nothing and publishes nothing | `LibraryUITests.LaunchPullRetryTests.aRetryThatStaysOfflineSettlesNothingAndPublishesNothing` |
+| A completed retry with local issues keeps a key whose lookup failed pending; the next open asks with Try Again | `LibraryUITests.LaunchPullRetryTests.aCompletedRetryWithLocalIssuesKeepsAKeyItCouldntCheckPending` |
+| The App retries only for the account's engine after a pull that wasn't `.completed`: not signed out, not for a stand-in engine | `LibraryUITests.LaunchPullRetryTests.noRetryAfterACompletedPull`; `LibraryUITests.LaunchPullRetryTests.noRetrySignedOut`; `LibraryUITests.LaunchPullRetryTests.noRetryForTheSignedOutEngineStandingInForAnAccount` |
+| One retry in flight; automatic retries at most every 30 seconds; the Sync Typography retry isn't limited and doesn't count | `LibraryUITests.LaunchPullRetryTests.oneRetryInFlightAndLaterRequestsJoinIt`; `LibraryUITests.LaunchPullRetryTests.automaticRetriesAreAtMostOneEvery30Seconds`; `LibraryUITests.LaunchPullRetryTests.turningOnTypographyRetriesEvenRightAfterAnAutomaticRetry` |
+| Only a reconnection (satisfied after not satisfied) retries | `LibraryUITests.LaunchPullRetryTests.onlyAPathThatBecomesSatisfiedIsAReconnection` |
+| A retry whose engine was replaced meanwhile applies nothing | `LibraryUITests.LaunchPullRetryTests.aSyncFolderChangeDuringARetryAppliesNothingFromTheOldEngine` |
 | The pending list is per account and sync folder; an earlier single list moves into the one in use | `LibraryUITests.RelinkTests.pendingListIsPerAccountAndFolder`; `LibraryUITests.RelinkTests.anEarlierSingleListMovesToTheFolderInUse` |
 | A failed relink keeps the question, with a message | `LibraryUITests.RelinkTests.failedRelinkReenablesTheSheetWithAMessage` |
 | The App registers identities for every book with a key, and checks each new key from a download or import | `LibraryUITests.RelinkTests.registersEveryBookWithAKey`; `LibraryUITests.RelinkTests.aDownloadReportsItsNewKeyOnce`; `LibraryUITests.RelinkTests.anImportedBookReportsItsKey` |

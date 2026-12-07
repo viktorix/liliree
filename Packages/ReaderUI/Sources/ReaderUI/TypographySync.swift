@@ -35,8 +35,8 @@ extension ReaderPreferences {
 ///   is saved.
 /// - **Turning it on:** if the server already has settings that differ from this device's,
 ///   the user chooses which to keep. Neither side is overwritten without asking. If the engine
-///   can't say whether the server has `settings.json` (no completed launch pull), the toggle
-///   stays off.
+///   can't say whether the server has `settings.json` (no completed launch pull), the launch
+///   pull is retried once; if it still can't say, the toggle stays off.
 @MainActor
 @Observable
 public final class TypographySync {
@@ -51,24 +51,29 @@ public final class TypographySync {
     @ObservationIgnored private let isEnabled: @MainActor () -> Bool
     @ObservationIgnored private let setEnabled: @MainActor (Bool) throws -> Void
     @ObservationIgnored private let remoteSettings: @MainActor () async -> RemoteFileState
+    @ObservationIgnored private let retryPull: @MainActor () async -> Void
 
     /// - Parameters:
     ///   - isEnabled: Whether typography sync is on for this device and account (false when signed out).
     ///   - setEnabled: Stores the toggle on this device.
     ///   - remoteSettings: Whether the sync folder has `settings.json`, from the engine's last
     ///     completed launch pull. `.unknown` keeps the toggle off.
+    ///   - retryPull: Retries a launch pull that didn't complete and waits a short time for it.
+    ///     Called once when turning it on finds `remoteSettings` `.unknown`.
     public init(
         settings: ReaderSettings,
         sync: any ProgressSyncService,
         isEnabled: @escaping @MainActor () -> Bool,
         setEnabled: @escaping @MainActor (Bool) throws -> Void,
-        remoteSettings: @escaping @MainActor () async -> RemoteFileState
+        remoteSettings: @escaping @MainActor () async -> RemoteFileState,
+        retryPull: @escaping @MainActor () async -> Void = {}
     ) {
         self.settings = settings
         self.sync = sync
         self.isEnabled = isEnabled
         self.setEnabled = setEnabled
         self.remoteSettings = remoteSettings
+        self.retryPull = retryPull
     }
 
     /// After a launch pull: uses the synced settings, if typography sync is on.
@@ -95,7 +100,13 @@ public final class TypographySync {
         guard !isEnabled() else { return }
         isWorking = true
         defer { isWorking = false }
-        switch await remoteSettings() {
+        var state = await remoteSettings()
+        if state == .unknown {
+            // Offline at launch, say, and back online now: one more try before giving up.
+            await retryPull()
+            state = await remoteSettings()
+        }
+        switch state {
         case .unknown:
             message = String(localized: "Couldn't check your server yet. Try again when you're online.", bundle: .module)
         case .absent:

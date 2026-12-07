@@ -166,6 +166,75 @@ import Testing
         #expect(try await sync.settings() == synced)
     }
 
+    /// Turning it on while the server state is unknown: one retry of the launch pull, then
+    /// `remoteSettings` again. `after` is the state the retry leaves.
+    func makeRetrying(_ settings: ReaderSettings, _ sync: MockProgressSyncService, _ toggle: Toggle,
+                      after: RemoteFileState, retries: @escaping @MainActor () -> Void) -> TypographySync {
+        TypographySync(
+            settings: settings, sync: sync,
+            isEnabled: { toggle.on },
+            setEnabled: { toggle.on = $0 },
+            remoteSettings: { toggle.remoteSettings },
+            retryPull: {
+                retries()
+                try? await sync.retryLaunchPull()
+                toggle.remoteSettings = after
+            }
+        )
+    }
+
+    @Test func aRetryThatFindsServerSettingsReadsThem() async throws {
+        let settings = makeSettings()
+        let sync = MockProgressSyncService(settings: synced)
+        let toggle = Toggle(on: false, remoteSettings: .unknown)
+        var retries = 0
+        let typography = makeRetrying(settings, sync, toggle, after: .present) { retries += 1 }
+        await typography.setOn(true)
+        #expect(retries == 1)
+        #expect(typography.message == nil)
+        // They differ from this device's: the usual question, with the server's settings.
+        #expect(typography.choice == synced)
+        await typography.choose(useSynced: true)
+        #expect(toggle.on)
+        #expect(settings.preferences == ReaderPreferences(synced))
+    }
+
+    @Test func aRetryThatFindsNoServerSettingsPublishesThisDevices() async throws {
+        let settings = makeSettings()
+        let sync = MockProgressSyncService()
+        let toggle = Toggle(on: false, remoteSettings: .unknown)
+        var retries = 0
+        let typography = makeRetrying(settings, sync, toggle, after: .absent) { retries += 1 }
+        await typography.setOn(true)
+        #expect(retries == 1)
+        #expect(toggle.on)
+        #expect(typography.message == nil)
+        #expect(try await sync.settings().map { ReaderPreferences($0) } == settings.preferences)
+    }
+
+    @Test func aRetryThatStaysOfflineLeavesItOff() async throws {
+        let settings = makeSettings()
+        let sync = MockProgressSyncService(settings: synced)
+        let toggle = Toggle(on: false, remoteSettings: .unknown)
+        var retries = 0
+        let typography = makeRetrying(settings, sync, toggle, after: .unknown) { retries += 1 }
+        await typography.setOn(true)
+        #expect(retries == 1)
+        #expect(!toggle.on)
+        #expect(typography.choice == nil)
+        #expect(typography.message == "Couldn't check your server yet. Try again when you're online.")
+        #expect(try await sync.settings() == synced)
+    }
+
+    @Test func aKnownServerStateDoesntRetry() async throws {
+        let toggle = Toggle(on: false, remoteSettings: .absent)
+        var retries = 0
+        let typography = makeRetrying(makeSettings(), MockProgressSyncService(), toggle, after: .absent) { retries += 1 }
+        await typography.setOn(true)
+        #expect(toggle.on)
+        #expect(retries == 0)
+    }
+
     @Test func serverFileNotReadYetIsReadBeforeDeciding() async throws {
         // The server has settings.json, but this device hasn't read it: a launch pull fills it in.
         let settings = makeSettings()

@@ -47,8 +47,8 @@ public final class SyncController {
     /// This device's library folders that are its sync folder or inside it, set up before that
     /// was refused. Kept, but shown in Settings so the user can fix it.
     public private(set) var conflictingFolders: [String] = []
-    /// Counts launch pulls finished by an account's engine. Watch it to apply synced state
-    /// (library folders, typography) after each one.
+    /// Counts launch pulls finished by an account's engine, and retries of one that completed.
+    /// Watch it to apply synced state (library folders, typography, pending re-links) after each one.
     public private(set) var accountPulls = 0
 
     /// Lines for Settings, most important first.
@@ -90,10 +90,21 @@ public final class SyncController {
     @ObservationIgnored private var current: (any ProgressSyncService)?
     @ObservationIgnored private var transition: Task<Void, Never>?
     @ObservationIgnored private(set) var launchPull: Task<Void, Never>?
+    /// The retry of the launch pull in flight, if any. Later requests join it.
+    @ObservationIgnored private(set) var launchPullRetry: Task<Bool, Never>?
+    /// When the last automatic retry (foreground or network) started.
+    @ObservationIgnored private var lastAutomaticRetry: ContinuousClock.Instant?
+    /// The app has been active once: the next activation is a return to the foreground.
+    @ObservationIgnored private var hasBeenActive = false
+    @ObservationIgnored private let now: @MainActor () -> ContinuousClock.Instant
+
+    /// At most one automatic retry of the launch pull this often.
+    public static let automaticRetryInterval: Duration = .seconds(30)
 
     /// - Parameters:
     ///   - protectedDataAvailable: Whether the Keychain can be read. The ID is never read
     ///     while this is false.
+    ///   - now: The clock for spacing automatic retries of the launch pull.
     public init(
         deviceStore: any DeviceIDStore,
         deviceName: String,
@@ -101,9 +112,11 @@ public final class SyncController {
         directory: SyncDirectory = .default,
         makeEngine: @escaping SyncEngineFactory,
         storage: @escaping SyncStorageFactory,
-        background: any BackgroundExecution = UIKitBackgroundExecution()
+        background: any BackgroundExecution = UIKitBackgroundExecution(),
+        now: @escaping @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.deviceStore = deviceStore
+        self.now = now
         self.deviceName = deviceName
         self.protectedDataAvailable = protectedDataAvailable
         self.directory = directory
@@ -276,6 +289,76 @@ public final class SyncController {
         if let accountEngine, accountEngine.engine as AnyObject === engine as AnyObject {
             accountPulls += 1
         }
+    }
+
+    // MARK: Retrying the launch pull
+
+    /// The app became active. The first time is the launch, which already pulls; after that,
+    /// a return to the foreground retries a launch pull that didn't complete.
+    public func sceneBecameActive() {
+        guard hasBeenActive else {
+            hasBeenActive = true
+            return
+        }
+        retryLaunchPullAutomatically()
+    }
+
+    /// The network came back: retries a launch pull that didn't complete.
+    public func networkBecameAvailable() {
+        retryLaunchPullAutomatically()
+    }
+
+    /// At most one automatic retry every `automaticRetryInterval`, counted from when it starts.
+    private func retryLaunchPullAutomatically() {
+        _ = startRetry { [self] in
+            if let lastAutomaticRetry, now() - lastAutomaticRetry < Self.automaticRetryInterval { return false }
+            lastAutomaticRetry = now()
+            return true
+        }
+    }
+
+    /// The user needs the server's state now (turning on Sync Typography): retries a launch pull
+    /// that didn't complete and waits up to `timeout` for it. Not limited like automatic retries.
+    /// Returns once the retry finished or the time is up; the retry itself carries on.
+    public func retryLaunchPull(waitingUpTo timeout: Duration) async {
+        guard let retry = startRetry(allowed: { true }) else { return }
+        let deadline = ContinuousClock.now + timeout
+        while launchPullRetry == retry, ContinuousClock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Starts a retry, or joins the one in flight. Only the account's engine retries, and only
+    /// when its last launch pull isn't `.completed`: never signed out, and never for the
+    /// signed-out engine standing in for an account. `allowed` is asked once that's decided.
+    ///
+    /// A retry that completes on the engine that's still the account's counts as a launch pull
+    /// (`accountPulls`), so the same steps run after it. Anything else applies nothing: the sync
+    /// folder or account changed meanwhile (the new engine has its own pull), or it didn't complete.
+    /// Errors go to the status line like the launch pull's, never to an alert.
+    private func startRetry(allowed: @escaping @MainActor () -> Bool) -> Task<Bool, Never>? {
+        if let launchPullRetry { return launchPullRetry }
+        guard let engine = accountEngine?.engine, current as AnyObject === engine as AnyObject else { return nil }
+        let task = Task { @MainActor [self] in
+            defer { launchPullRetry = nil }
+            guard await engine.lastLaunchPull().outcome != .completed, isAccountEngine(engine), allowed() else { return false }
+            do {
+                try await engine.retryLaunchPull()
+            } catch {
+                record(error)
+            }
+            guard isAccountEngine(engine), await engine.lastLaunchPull().outcome == .completed,
+                  isAccountEngine(engine) else { return false }
+            accountPulls += 1
+            return true
+        }
+        launchPullRetry = task
+        return task
+    }
+
+    private func isAccountEngine(_ engine: any ProgressSyncService) -> Bool {
+        guard let accountEngine else { return false }
+        return accountEngine.engine as AnyObject === engine as AnyObject && current as AnyObject === engine as AnyObject
     }
 
     /// Whether the current engine's cache reflects the server. For an account's engine: its last

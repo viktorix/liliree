@@ -15,6 +15,7 @@ struct LilireeApp: App {
     @State private var sync: SyncController
     @State private var typography: TypographySync
     @State private var relink: RelinkCoordinator
+    @State private var network: NetworkWatcher
     private let backend: Backend
     private let login: any CloudLoginService
 
@@ -39,7 +40,9 @@ struct LilireeApp: App {
             sync: sync.service,
             isEnabled: { sync.configuration?.syncTypography ?? false },
             setEnabled: { try sync.setSyncTypography($0) },
-            remoteSettings: { await sync.remoteState(of: .settings) }
+            remoteSettings: { await sync.remoteState(of: .settings) },
+            // The same wait as opening a book.
+            retryPull: { await sync.retryLaunchPull(waitingUpTo: RelinkCoordinator.openTimeout) }
         )
         readerSettings.onUserChange = { typography.userChanged($0) }
         let relink = RelinkCoordinator(
@@ -55,6 +58,7 @@ struct LilireeApp: App {
         _readerSettings = State(initialValue: readerSettings)
         _typography = State(initialValue: typography)
         _relink = State(initialValue: relink)
+        _network = State(initialValue: NetworkWatcher { sync.networkBecameAvailable() })
     }
 
     /// Folders the user adds or removes go to `library.json`; the library stays clear of the
@@ -69,7 +73,8 @@ struct LilireeApp: App {
         WindowGroup {
             RootView(
                 library: library, accounts: accounts, login: login,
-                readerSettings: readerSettings, sync: sync, typography: typography, relink: relink, mockCloud: backend.mockCloud
+                readerSettings: readerSettings, sync: sync, typography: typography, relink: relink,
+                network: network, mockCloud: backend.mockCloud
             )
                 .onChange(of: accounts.account) { _, account in
                     // Signed in or out: the library and sync talk to the new account (or none).
@@ -170,6 +175,7 @@ struct RootView: View {
     let sync: SyncController
     let typography: TypographySync
     let relink: RelinkCoordinator
+    let network: NetworkWatcher
     let mockCloud: MockCloudFileService?
 
     @Environment(\.scenePhase) private var scenePhase
@@ -193,13 +199,15 @@ struct RootView: View {
             }
         }
         .task {
+            // The network coming back retries a launch pull that didn't complete.
+            network.start()
             await sync.setAccount(accounts.account, books: library.books)
             await relink.register(library.books)
         }
         .onChange(of: sync.accountPulls) {
-            // After each launch pull: the synced folder list (merged the first time), then typography
-            // if it's on, then this library's identities for re-linking, and new keys that couldn't
-            // be settled before the pull.
+            // After each launch pull, and each retry of one that completed: the synced folder list
+            // (merged the first time), then typography if it's on, then this library's identities
+            // for re-linking, and new keys that couldn't be settled before the pull.
             Task {
                 await sync.applyLibraryFolders(to: library)
                 await typography.applyAfterLaunch()
@@ -222,6 +230,11 @@ struct RootView: View {
             case .active: Task { await sync.retryDevice() }
             @unknown default: break
             }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            // Back in the foreground: retries a launch pull that didn't complete. The first
+            // activation is the launch, which already pulls.
+            if phase == .active { sync.sceneBecameActive() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
             // First unlock after a restart: the device ID can be read now.
