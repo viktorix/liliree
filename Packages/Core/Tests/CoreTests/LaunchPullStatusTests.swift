@@ -4,8 +4,9 @@ import Foundation
 import Testing
 
 @Suite struct LaunchPullStatusTests {
-    @Test func legacyConformerDefaultsToNotRunAndUnknown() async {
+    @Test func legacyConformerDefaultsToNotRunAndUnknown() async throws {
         let sync: any ProgressSyncService = LegacyProgressSyncService()
+        try await sync.retryLaunchPull()
         #expect(await sync.lastLaunchPull() == LaunchPullStatus(outcome: .notRun))
         for file in [SharedSyncFile.library, .settings, .collections] {
             #expect(await sync.remoteState(ofSharedFile: file) == .unknown)
@@ -18,6 +19,27 @@ import Testing
         for file in [SharedSyncFile.library, .settings, .collections] {
             #expect(await sync.remoteState(ofSharedFile: file) == .unknown)
         }
+    }
+
+    @Test func mockRetryAndLocalIssuesAreIndependentlySettable() async throws {
+        let original = LaunchPullStatus(outcome: .offline, finishedAt: .distantPast)
+        let mock = MockProgressSyncService(launchPullStatus: original, remoteFileStates: [.settings: .present])
+        let sync: any ProgressSyncService = mock
+        let paths = ["links/book.json"]
+        await mock.setLaunchPullLocalIssuePaths(paths)
+        #expect(await sync.lastLaunchPull().outcome == .offline)
+        #expect(await sync.lastLaunchPull().localIssuePaths == paths)
+        #expect(await sync.remoteState(ofSharedFile: .settings) == .present)
+
+        let completed = LaunchPullStatus(outcome: .completed, finishedAt: .now, localIssuePaths: paths)
+        await mock.setRetryLaunchPullStatus(completed)
+        #expect(await sync.lastLaunchPull().outcome == .offline)
+        try await sync.retryLaunchPull()
+        #expect(await sync.lastLaunchPull() == completed)
+        #expect(await sync.remoteState(ofSharedFile: .settings) == .present)
+
+        await mock.setLaunchPullLocalIssuePaths([])
+        #expect(await sync.lastLaunchPull() == LaunchPullStatus(outcome: .completed, finishedAt: completed.finishedAt))
     }
 
     @Test func mockStatusAndEachFileAreIndependentlySettable() async throws {

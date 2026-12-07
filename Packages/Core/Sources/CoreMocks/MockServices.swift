@@ -50,6 +50,7 @@ public actor MockProgressSyncService: ProgressSyncService {
     private var overrides: [BookKey: MetadataOverride] = [:]
     private var sessionsByKey: [BookKey: [ReadingSession]] = [:]
     private var storedCollections: [BookCollection] = []
+    private var retryLaunchPullStatus: LaunchPullStatus?
     private var launchPullStatus: LaunchPullStatus
     private var remoteFileStates: [SharedSyncFile: RemoteFileState]
 
@@ -228,6 +229,17 @@ public actor MockProgressSyncService: ProgressSyncService {
     /// Independently configured per file; unrelated files and launch status are unchanged.
     public func setRemoteState(_ state: RemoteFileState, ofSharedFile name: SharedSyncFile) {
         remoteFileStates[name] = state
+    }
+
+    /// Configure local diagnostics without changing the currently reported server outcome.
+    public func setLaunchPullLocalIssuePaths(_ paths: [String]) { launchPullStatus.localIssuePaths = paths }
+
+    /// Status to publish after a successful retry, independently of current status and remote file states.
+    public func setRetryLaunchPullStatus(_ status: LaunchPullStatus?) { retryLaunchPullStatus = status }
+
+    public func retryLaunchPull() async throws {
+        try await pullOnLaunch()
+        if let retryLaunchPullStatus { launchPullStatus = retryLaunchPullStatus }
     }
 
     public func lastLaunchPull() async -> LaunchPullStatus { launchPullStatus }
