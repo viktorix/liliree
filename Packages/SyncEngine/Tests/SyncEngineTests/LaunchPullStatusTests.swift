@@ -252,6 +252,40 @@ struct LaunchPullStatusTests {
         try await engine.retryLaunchPull()
         #expect(await engine.lastLaunchPull().outcome == .completed)
         #expect(await engine.lastLaunchPull().localIssuePaths.isEmpty)
+        #expect(await engine.unreadableLocalFiles().contains { $0.hasPrefix("quarantine/progress/book.") })
+        #expect(try await engine.relinkCandidates(for: .init(key: .init(rawValue: "new"), fileName: "New.epub")).isEmpty)
+    }
+
+    @Test func failedCandidateCacheWriteRefusesLookupUntilRetry() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let engine = try fixture.engine("a")
+        let blockedPath = "progress/earlier.json"
+        let obstruction = fixture.directory.appendingPathComponent("a/" + blockedPath)
+        try FileManager.default.createDirectory(at: obstruction, withIntermediateDirectories: false)
+        let earlier = position(key: "earlier", percent: 0.6, device: "other-device")
+        var envelope = SyncEnvelope(value: earlier)
+        envelope.identity = BookIdentity(key: earlier.bookKey, nextcloudFileID: "sample-id", fileName: "Earlier.epub")
+        await fixture.mock.addFile(path("earlier"), data: try SyncJSON.encode(envelope))
+        let updated = BookIdentity(key: .init(rawValue: "updated"), nextcloudFileID: "sample-id", fileName: "Updated.epub")
+
+        try await engine.pullOnLaunch()
+
+        #expect(await engine.lastLaunchPull().outcome == .completed)
+        #expect(await engine.lastLaunchPull().localIssuePaths == [blockedPath])
+        #expect(try await engine.progress(for: earlier.bookKey) == nil)
+        await #expect(throws: SyncEngineError.unreadableLocalFile(blockedPath)) {
+            try await engine.relinkCandidates(for: updated)
+        }
+
+        try FileManager.default.removeItem(at: obstruction)
+        try await engine.retryLaunchPull()
+
+        #expect(await engine.lastLaunchPull().outcome == .completed)
+        #expect(await engine.lastLaunchPull().localIssuePaths.isEmpty)
+        #expect(try await engine.relinkCandidates(for: updated) == [
+            .init(previousKey: earlier.bookKey, fileName: "Earlier.epub", match: .nextcloudFileID, progress: earlier)
+        ])
     }
 
     @Test func blockedCopyAndCacheWriteReportRelativePaths() async throws {
@@ -291,6 +325,9 @@ struct LaunchPullStatusTests {
         #expect(await engine.remoteState(ofSharedFile: .settings) == .unknown)
         #expect(try await engine.progress(for: .init(rawValue: "book")) != nil)
         #expect(await fixture.storage.writes.isEmpty)
+        await #expect(throws: SyncEngineError.unreadableLocalFile("shared.json")) {
+            try await engine.relinkCandidates(for: .init(key: .init(rawValue: "new"), fileName: "New.epub"))
+        }
 
         try FileManager.default.removeItem(at: shared)
         try await engine.retryLaunchPull()

@@ -23,6 +23,7 @@ extension SyncEngine {
     }
 
     public func relinkCandidates(for identity: BookIdentity) async throws -> [RelinkCandidate] {
+        try requireCandidateCache()
         let keys = Set(records.keys).union(shared.markers.keys).union(shared.metadata.keys)
             .union(shared.stats.keys.compactMap { $0.split(separator: "/").first.map(String.init) })
         var result: [RelinkCandidate] = []
@@ -38,6 +39,7 @@ extension SyncEngine {
             guard try await hasSyncedData(for: BookKey(rawValue: key)) else { continue }
             result.append(.init(previousKey: BookKey(rawValue: key), fileName: previous.fileName, match: match, progress: latestProgress(key)))
         }
+        try requireCandidateCache()
         return result.sorted {
             if $0.match != $1.match { return $0.match > $1.match }
             let left = $0.progress?.updatedAt, right = $1.progress?.updatedAt
@@ -45,6 +47,16 @@ extension SyncEngine {
             if left != nil, right == nil { return true }
             if let left, let right, left != right { return left > right }
             return $0.previousKey.rawValue < $1.previousKey.rawValue
+        }
+    }
+
+    private func requireCandidateCache() throws {
+        let candidateFolders = ["progress/", "markers/", "metadata/", "stats/", "identities/", "links/"]
+        // A failure for an earlier key can hide a stronger match or make a match look unique.
+        if let path = localIssues.activePaths.sorted().first(where: { path in
+            path == "shared.json" || candidateFolders.contains { path.hasPrefix($0) }
+        }) {
+            throw SyncEngineError.unreadableLocalFile(path)
         }
     }
 
