@@ -132,8 +132,10 @@ extension SyncEngine {
                 record.remoteSchemaVersion = remote.schemaVersion
                 next.links?[key] = record
                 next.fingerprints[file.path] = fingerprint
-                try persistShared(next, bookFile: "links/" + key)
-                invalidRemoteLinkKeys.remove(key)
+                let cached = try LaunchPullAttempt.cache("links/\(key).json", on: attempt) {
+                    try persistShared(next, bookFile: "links/" + key)
+                }
+                if cached { invalidRemoteLinkKeys.remove(key) }
             } catch {
                 attempt.record(error)
                 invalidRemoteLinkKeys.insert(key)

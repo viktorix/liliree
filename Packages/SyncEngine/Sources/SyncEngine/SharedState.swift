@@ -171,7 +171,9 @@ extension SyncEngine {
                     record.value = SyncEnvelope(value: mergedSessions(envelope.value, record.value?.value ?? []))
                 }
                 next.stats[key] = record
-                try persistShared(next, bookFile: "stats/" + book)
+                try LaunchPullAttempt.cache("stats/\(book).json", on: launchAttempt) {
+                    try persistShared(next, bookFile: "stats/" + book)
+                }
             }
             knownStatsBooks.insert(book)
         } catch CloudError.offline {
@@ -212,34 +214,43 @@ extension SyncEngine {
     }
 
     // Time is injectable internally for deterministic throttle tests.
-    func heartbeat(at now: Date = .now) async throws {
-        try await retryConflicts { try await self.heartbeatAttempt(at: now) }
+    func heartbeat(at now: Date = .now, launchAttempt: LaunchPullAttempt? = nil) async throws {
+        try await retryConflicts { try await self.heartbeatAttempt(at: now, launchAttempt: launchAttempt) }
     }
 
-    private func heartbeatAttempt(at now: Date) async throws {
+    private func heartbeatAttempt(at now: Date, launchAttempt: LaunchPullAttempt?) async throws {
         try validateComponent(device.id)
         let previous = shared.deviceFiles?[device.id]
         guard shared.pendingHeartbeat != nil || previous == nil || previous!.name != device.name
                 || now.timeIntervalSince(previous!.lastSeen) > 24 * 60 * 60 else { return }
         let value = shared.pendingHeartbeat ?? SyncedDevice(identity: device, lastSeen: now)
-        if shared.pendingHeartbeat == nil {
-            var next = shared
-            next.pendingHeartbeat = value
-            try persistShared(next)
+        let staged = try LaunchPullAttempt.cache("shared.json", on: launchAttempt) {
+            if shared.pendingHeartbeat == nil {
+                var next = shared
+                next.pendingHeartbeat = value
+                try persistShared(next)
+            }
         }
         let path = remotePath("devices/\(device.id).json")
         let version = try await readVersionIfPresent(path)
         let remote = try version.map { try SyncJSON.decode(SyncedDevice.self, from: $0.data) }
         if let remote, remote.id != device.id { throw SyncEngineError.mismatchedDeviceID }
+        guard staged else { return }
         let winner = remote.map { $0.lastSeen > value.lastSeen ? $0 : value } ?? value
-        let fingerprint = try await writeConditionally(SyncJSON.encode(winner), to: path, version: version)
+        let fingerprint: FileFingerprint?
+        do {
+            fingerprint = try await writeConditionally(SyncJSON.encode(winner), to: path, version: version,
+                                                       launchAttempt: launchAttempt)
+        } catch SyncEngineError.unreadableLocalFile where launchAttempt != nil {
+            return
+        }
         var next = shared
         if next.deviceFiles == nil { next.deviceFiles = [:] }
         next.deviceFiles?[device.id] = winner
         next.lastSeen = winner.lastSeen
         if next.pendingHeartbeat == value { next.pendingHeartbeat = nil }
         next.fingerprints[path] = fingerprint
-        try persistShared(next)
+        try LaunchPullAttempt.cache("shared.json", on: launchAttempt) { try persistShared(next) }
     }
 
     func pullSharedOnLaunch(_ attempt: LaunchPullAttempt) async throws {
@@ -253,11 +264,11 @@ extension SyncEngine {
         statsMayExist = root.contains { $0.isFolder && $0.path == remotePath("stats") }
         var firstError: (any Error)?
         for name in ["library.json", "settings.json", "collections.json"] {
-            do { try await refreshRootFile(name, listing: root) }
+            do { try await refreshRootFile(name, listing: root, attempt: attempt) }
             catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         // Write before listing devices so this launch can cache the new fingerprint.
-        do { try await heartbeat() } catch { attempt.record(error); if firstError == nil { firstError = error } }
+        do { try await heartbeat(launchAttempt: attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
         do { try await refreshDevices(attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
         for kind in ["markers", "metadata"] {
             do { try await refreshPerBook(kind, attempt: attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
@@ -266,7 +277,7 @@ extension SyncEngine {
         if let firstError { throw firstError }
     }
 
-    private func refreshRootFile(_ name: String, listing: [CloudItem]) async throws {
+    private func refreshRootFile(_ name: String, listing: [CloudItem], attempt: LaunchPullAttempt) async throws {
         let path = remotePath(name)
         let matches = listing.filter { !$0.isFolder && $0.path == path }
         let fingerprint = matches.count == 1 ? matches.first.map(FileFingerprint.init) : nil
@@ -277,7 +288,8 @@ extension SyncEngine {
         let bytes = matches.isEmpty ? nil : try await readIfPresent(path)
         // A local save/upload during the read invalidates this result, including
         // a save that has already flushed by the time the read resumes.
-        guard generation == rootGenerations[name] else { return }
+        guard generation == rootGenerations[name],
+              let file = sharedFile(at: path), activeRootWrites[file, default: 0] == 0 else { return }
         var next = shared
         guard let bytes else {
             if name == "library.json", next.library.value != nil {
@@ -292,7 +304,7 @@ extension SyncEngine {
             // Settings stay local, with no new pending upload: only an App save
             // may opt them in. Preserve any upload already explicitly queued.
             next.fingerprints[path] = nil
-            try persistShared(next)
+            try cacheRootFile(next, at: path, attempt: attempt)
             return
         }
         switch name {
@@ -321,7 +333,12 @@ extension SyncEngine {
             if next.collections.pending == nil { next.collections.value = value }
         }
         next.fingerprints[path] = fingerprint
-        try persistShared(next)
+        try cacheRootFile(next, at: path, attempt: attempt)
+    }
+
+    private func cacheRootFile(_ next: SharedState, at path: String, attempt: LaunchPullAttempt) throws {
+        let cached = try LaunchPullAttempt.cache("shared.json", on: attempt) { try persistShared(next) }
+        if !cached, let file = sharedFile(at: path) { attempt.rootStates[file] = .unknown }
     }
 
     private func refreshDevices(_ attempt: LaunchPullAttempt) async throws {
@@ -334,7 +351,7 @@ extension SyncEngine {
             next.deviceFiles?[id] = nil
             next.fingerprints[remotePath("devices/\(id).json")] = nil
         }
-        try persistShared(next)
+        try LaunchPullAttempt.cache("shared.json", on: attempt) { try persistShared(next) }
         var firstError: (any Error)?
         for file in files where !file.isFolder && file.name.hasSuffix(".json") {
             do {
@@ -351,7 +368,7 @@ extension SyncEngine {
                 if next.deviceFiles == nil { next.deviceFiles = [:] }
                 next.deviceFiles?[id] = value
                 next.fingerprints[file.path] = fingerprint
-                try persistShared(next)
+                try LaunchPullAttempt.cache("shared.json", on: attempt) { try persistShared(next) }
             } catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
@@ -396,7 +413,9 @@ extension SyncEngine {
                     next.metadata[key] = record
                 }
                 next.fingerprints[file.path] = fingerprint
-                try persistShared(next, bookFile: kind + "/" + key)
+                try LaunchPullAttempt.cache("\(kind)/\(key).json", on: attempt) {
+                    try persistShared(next, bookFile: kind + "/" + key)
+                }
             } catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
@@ -439,9 +458,20 @@ extension SyncEngine {
         if let firstError { throw firstError }
     }
 
+    private func pushRoot(_ file: SharedSyncFile, _ operation: () async throws -> Void) async throws {
+        setRemoteState(.unknown, for: file)
+        rootGenerations[Self.sharedFileNames[file]!] = UUID()
+        activeRootWrites[file, default: 0] += 1
+        defer {
+            activeRootWrites[file, default: 0] -= 1
+            remoteStateRevisions[file] = UUID()
+        }
+        do { try await retryConflicts(operation) }
+        catch { setRemoteState(.unknown, for: file); throw error }
+    }
+
     private func pushLibrary() async throws {
-        do { try await retryConflicts { try await self.pushLibraryAttempt() } }
-        catch { setRemoteState(.unknown, for: .library); throw error }
+        try await pushRoot(.library) { try await self.pushLibraryAttempt() }
     }
 
     private func pushLibraryAttempt() async throws {
@@ -494,8 +524,7 @@ extension SyncEngine {
     }
 
     private func pushSettings() async throws {
-        do { try await retryConflicts { try await self.pushSettingsAttempt() } }
-        catch { setRemoteState(.unknown, for: .settings); throw error }
+        try await pushRoot(.settings) { try await self.pushSettingsAttempt() }
     }
 
     private func pushSettingsAttempt() async throws {
@@ -521,8 +550,7 @@ extension SyncEngine {
     }
 
     private func pushCollections() async throws {
-        do { try await retryConflicts { try await self.pushCollectionsAttempt() } }
-        catch { setRemoteState(.unknown, for: .collections); throw error }
+        try await pushRoot(.collections) { try await self.pushCollectionsAttempt() }
     }
 
     private func pushCollectionsAttempt() async throws {

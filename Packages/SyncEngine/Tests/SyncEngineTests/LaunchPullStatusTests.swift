@@ -46,9 +46,10 @@ struct LaunchPullStatusTests {
             #expect(await engine.remoteState(ofSharedFile: file) == .unknown)
         }
         // The one-shot failure has gone away; this pull alone establishes current state.
-        try await engine.pullOnLaunch()
-        #expect(await engine.lastLaunchPull().outcome == .completed)
-        #expect(await engine.remoteState(ofSharedFile: .library) == .present)
+        let service: any ProgressSyncService = engine
+        try await service.retryLaunchPull()
+        #expect(await service.lastLaunchPull().outcome == .completed)
+        #expect(await service.remoteState(ofSharedFile: .library) == .present)
     }
 
     @Test(arguments: steps)
@@ -180,7 +181,7 @@ struct LaunchPullStatusTests {
         try await fixture.mock.deleteItem(at: "/.liliree/library.json")
         let engine = try fixture.engine("a")
         await fixture.storage.pauseNextRead(at: "/.liliree/links/book.json")
-        let launch = Task { try await engine.pullOnLaunch() }
+        let launch = Task { try await engine.retryLaunchPull() }
         await fixture.storage.waitForPausedRead()
         try await save(.library, on: engine)
         await fixture.storage.pauseNextWrite()
@@ -220,19 +221,142 @@ struct LaunchPullStatusTests {
         #expect(await engine.lastLaunchPull().outcome == .completed)
     }
 
-    @Test func blockedLocalFilePreventsCompletedStatus() async throws {
+    @Test func repeatingBlockedLocalFileDoesNotBlockServerCompletion() async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
         _ = try fixture.engine("a")
-        try Data("unreadable".utf8).write(to: fixture.directory.appendingPathComponent("a/progress/book.json"))
+        let localPath = "progress/book.json"
+        let bytes = Data("unreadable".utf8)
+        let directory = fixture.directory.appendingPathComponent("a")
+        try bytes.write(to: directory.appendingPathComponent(localPath))
+        await fixture.mock.addFile("/.liliree/settings.json", data: try SyncJSON.encode(SyncedReaderSettings()))
         let engine = try SyncEngine(storage: fixture.storage, configuration: .init(), device: .init(id: "a", name: "a"),
-            localDirectory: fixture.directory.appendingPathComponent("a"), quarantineMoveFailures: ["progress/book.json"])
-        try await engine.pullOnLaunch()
-        #expect(await engine.lastLaunchPull().outcome == .incomplete)
-        #expect(await engine.remoteState(ofSharedFile: .library) == .unknown)
+            localDirectory: directory, quarantineMoveFailures: [localPath])
+
+        for _ in 0..<2 {
+            try await engine.retryLaunchPull()
+            let status = await engine.lastLaunchPull()
+            #expect(status.outcome == .completed)
+            #expect(status.localIssuePaths == [localPath])
+            #expect(await engine.remoteState(ofSharedFile: .library) == .absent)
+            #expect(await engine.remoteState(ofSharedFile: .settings) == .present)
+            #expect(try await engine.hasSyncedData(for: .init(rawValue: "book")))
+            #expect(try Data(contentsOf: directory.appendingPathComponent(localPath)) == bytes)
+        }
+
+        await fixture.storage.failNext(.list, at: "/.liliree/links", with: .offline)
+        try await engine.retryLaunchPull()
+        #expect(await engine.lastLaunchPull().outcome == .offline)
+        #expect(await engine.lastLaunchPull().localIssuePaths == [localPath])
         await engine.setQuarantineMoveFailures([])
-        try await engine.pullOnLaunch()
+        try await engine.retryLaunchPull()
         #expect(await engine.lastLaunchPull().outcome == .completed)
+        #expect(await engine.lastLaunchPull().localIssuePaths.isEmpty)
+    }
+
+    @Test func blockedCopyAndCacheWriteReportRelativePaths() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let engine = try fixture.engine("a")
+        let directory = fixture.directory.appendingPathComponent("a")
+        for name in ["incoming", "destination"] {
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent("progress/\(name).json"),
+                                                    withIntermediateDirectories: true)
+        }
+        try await engine.save(position())
+        try await engine.relink(.init(rawValue: "destination"), continuing: .init(rawValue: "book"))
+        try await fixture.put(position(key: "incoming"))
+
+        try await engine.retryLaunchPull()
+
+        #expect(await engine.lastLaunchPull().outcome == .completed)
+        #expect(await engine.lastLaunchPull().localIssuePaths == ["links/destination.json", "progress/destination.json", "progress/incoming.json"])
+        #expect(try await engine.hasSyncedData(for: .init(rawValue: "incoming")))
+        #expect(try await engine.hasSyncedData(for: .init(rawValue: "destination")))
+        #expect(await engine.remoteState(ofSharedFile: .library) == .absent)
+    }
+
+    @Test func rootCacheWriteFailureLeavesItsStateUnknown() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let engine = try fixture.engine("a")
+        let shared = fixture.directory.appendingPathComponent("a/shared.json")
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        await fixture.mock.addFile("/.liliree/settings.json", data: try SyncJSON.encode(SyncedReaderSettings(theme: .dark)))
+        try await fixture.put(position())
+
+        try await engine.retryLaunchPull()
+        #expect(await engine.lastLaunchPull().outcome == .completed)
+        #expect(await engine.lastLaunchPull().localIssuePaths == ["shared.json"])
+        #expect(await engine.remoteState(ofSharedFile: .settings) == .unknown)
+        #expect(try await engine.progress(for: .init(rawValue: "book")) != nil)
+        #expect(await fixture.storage.writes.isEmpty)
+
+        try FileManager.default.removeItem(at: shared)
+        try await engine.retryLaunchPull()
+        #expect(await engine.lastLaunchPull().localIssuePaths.isEmpty)
+        #expect(await engine.remoteState(ofSharedFile: .settings) == .present)
+        #expect(await engine.settings()?.theme == .dark)
+    }
+
+    @Test func retryJoinsAnInFlightLaunch() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let engine = try fixture.engine("a")
+        try await fixture.put(position())
+        await fixture.storage.pauseNextRead(at: path("book"))
+        let launch = Task { try await engine.pullOnLaunch() }
+        await fixture.storage.waitForPausedRead()
+        let retry = Task { try await engine.retryLaunchPull() }
+        // Let the second caller reach the engine while the first read is suspended.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await fixture.storage.progressLists == ["/.liliree/progress"])
+        #expect(await engine.lastLaunchPull().outcome == .notRun)
+        await fixture.storage.resumeRead()
+        try await launch.value
+        try await retry.value
+        #expect(await fixture.storage.progressLists == ["/.liliree/progress"])
+        #expect(await engine.lastLaunchPull().outcome == .completed)
+    }
+
+    @Test func retryWaitsForAnInFlightBookPull() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let engine = try fixture.engine("a")
+        try await fixture.put(position())
+        await fixture.storage.pauseNextRead(at: path("book"))
+        let open = Task { try await engine.pullOnOpen(for: .init(rawValue: "book")) }
+        await fixture.storage.waitForPausedRead()
+        let retry = Task { try await engine.retryLaunchPull() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await fixture.storage.progressLists.isEmpty)
+        await fixture.storage.resumeRead()
+        #expect(try await open.value == nil)
+        try await retry.value
+        #expect(await fixture.storage.progressLists == ["/.liliree/progress"])
+        #expect(await engine.lastLaunchPull().outcome == .completed)
+    }
+
+    @Test func retryDuringWritePreflightKeepsRootUnknownUntilWriteFinishes() async throws {
+        let fixture = try Fixture()
+        defer { fixture.clean() }
+        let engine = try fixture.engine("a")
+        try await engine.pullOnLaunch()
+        try await save(.library, on: engine)
+        let libraryPath = "/.liliree/library.json"
+        await fixture.mock.addFile(libraryPath,
+                                   data: try SyncJSON.encode(SyncedLibrary(folders: ["/Earlier"])))
+        await fixture.storage.pauseNextRead(at: libraryPath)
+        let push = Task { try await engine.flush() }
+        await fixture.storage.waitForPausedRead()
+        try await fixture.mock.deleteItem(at: libraryPath)
+
+        try await engine.retryLaunchPull()
+        #expect(await engine.lastLaunchPull().outcome == .completed)
+        #expect(await engine.remoteState(ofSharedFile: .library) == .unknown)
+        await fixture.storage.resumeRead()
+        try await push.value
+        #expect(await engine.remoteState(ofSharedFile: .library) == .present)
     }
 
     private func save(_ file: SharedSyncFile, on engine: SyncEngine) async throws {

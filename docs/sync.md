@@ -159,6 +159,20 @@ reads in the cache; it does not roll the entire launch back.
 7. Finish any book links (section 7).
 8. Offline: return without an offline error, keep cached data and queued work, and still finish book links from what's on the device.
 
+After the launch refresh, `lastLaunchPull()` reports the server outcome and a
+finish time. A pull with a server or remote-data error is `.incomplete`. Any
+offline error takes precedence. `.completed` means the server checks finished,
+and `localIssuePaths` separately lists active cache, link and copy failures by
+path inside the local sync store. Quarantine archives remain available through
+the engine's local diagnostics.
+
+Call `retryLaunchPull()` on the current engine to refresh after a failed pull or
+an unknown shared-file state. Concurrent launch refreshes await the same work.
+A launch refresh waits for active book-open pulls, and book-open pulls that
+arrive during a launch refresh wait for it to finish. A failed retry preserves
+earlier successful reads. The App should read the new outcome before applying
+shared state or settling a pending re-link check.
+
 Reading stats normally stay on demand: `sessions(for:)` lists the book's stats
 folder and reads each device file. Quarantined stats and identities can add recovery
 reads during launch. See [request counts](#13-request-counts).
@@ -372,6 +386,8 @@ MoonImport is still a placeholder: it cannot read Moon+ files yet. Core defines 
 | Discards an unreadable local cache file | It moves the original unchanged to `quarantine/`, then starts an empty, writable entry. Server data refills on a successful launch. Unsynced changes in the unreadable file may be unavailable. If the move fails, that original path stays blocked and launch retries; other books can still save. |
 | Deletes quarantined files | They're kept for inspection. |
 | Writes another device's stats or device file | Writes are restricted to this device's ID. Reusing the same ID for two installations breaks that separation; conflicts still re-read and merge stats or compare heartbeat time. The App keeps the ID in a this-device-only Keychain item, so a backup restored onto another device doesn't copy it. |
+| Publishes server absence from a partial launch listing | Only a completed server check can publish a root listing. Root cache failures keep the affected file unknown. An active write or a write that overlapped the listing prevents that listing from superseding its state. |
+| Treats a failed local cache or link operation as proof that a book is empty | The pull reports the local paths separately from server completion. Affected keys stay uncertain for re-linking. |
 | Saves a position under a stand-in device ID | Until the device ID can be read (before the first unlock after a restart), no engine runs and saves wait. They're stored with the real ID once it's readable. |
 | Changes or deletes an earlier key's files when relinking | Relinking only copies forward. |
 | Requires a guessed match to recover a changed book | Candidate ranking and conservative data checks let the App require confirmation whenever a match is uncertain. Automatic selection remains an App responsibility. |
@@ -486,6 +502,11 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | Launch restores absent local positions but preserves existing positions | `EngineTests.saveFlushRestoresOnAnotherDevice`; `EngineTests.lastWriteWinsBothDirectionsAndPreservesLocalForPrompt` |
 | Root, device, marker, metadata and link reads track changes | `LaunchStateTests.sharedFingerprintsReadChangesAndPersistAfterUploads`; `SharedStateTests.launchCountsIncludeHeartbeatAndSharedFiles` |
 | A partial network failure can retain earlier successful launch reads | `AppendixTests.partialLaunchKeepsSuccessfulReadsAcrossRestart` |
+| A retry can complete after offline; partial root listings remain unpublished | `LaunchPullStatusTests.offlineInAnyLaunchStepIsRecordedEvenAfterRecovery`; `LaunchPullStatusTests.failedPullDoesNotPublishItsPartialRootListing` |
+| A retry shares an active launch refresh and waits for an active book-open pull | `LaunchPullStatusTests.retryJoinsAnInFlightLaunch`; `LaunchPullStatusTests.retryWaitsForAnInFlightBookPull` |
+| A local root-cache write failure leaves that file unknown until it can be cached | `LaunchPullStatusTests.rootCacheWriteFailureLeavesItsStateUnknown` |
+| A retry cannot replace root state during a write, including its version check | `LaunchPullStatusTests.writeDuringPullCannotBeReplacedByEarlierAbsentListing`; `LaunchPullStatusTests.retryDuringWritePreflightKeepsRootUnknownUntilWriteFinishes` |
+| Repeated local failures report their paths, preserve uncertainty for affected books, and allow server completion | `LaunchPullStatusTests.repeatingBlockedLocalFileDoesNotBlockServerCompletion`; `LaunchPullStatusTests.blockedCopyAndCacheWriteReportRelativePaths` |
 | Heartbeat writes only its own file and throttles across restart until over 24 hours or a name change | `LaunchStateTests.concurrentLaunchesWriteIndependentDeviceFiles`; `LaunchStateTests.heartbeatThrottlesAcrossRestartAndRefreshesName` |
 | Failed heartbeat persists and retries on launch or flush; newer server heartbeat wins | `SafetyTests.heartbeatConflictRetainsDurableQueueForFlushAndProtectsNewerDevice` |
 | Book open makes a fresh progress read and prompts only for newer, further-ahead, other-device progress; declining is not persisted | `EngineTests.openRules` |

@@ -29,6 +29,9 @@ public actor SyncEngine: ProgressSyncService {
     var remoteFileStates: [SharedSyncFile: RemoteFileState] = [:]
     var remoteStateRevisions: [SharedSyncFile: UUID] = [:]
     var activeRootWrites: [SharedSyncFile: Int] = [:]
+    private var launchPullTask: Task<Void, any Error>?
+    private var activeBookPulls = 0
+    private var bookPullsFinished: CheckedContinuation<Void, Never>?
     private let waitForFlushDebounce: @Sendable (Duration) async throws -> Void
     private var flushTask: Task<Void, any Error>?
 
@@ -189,6 +192,23 @@ public actor SyncEngine: ProgressSyncService {
     }
 
     public func pullOnLaunch() async throws {
+        try await retryLaunchPull()
+    }
+
+    public func retryLaunchPull() async throws {
+        if let launchPullTask { return try await launchPullTask.value }
+        let task = Task {
+            defer { launchPullTask = nil }
+            if activeBookPulls > 0 {
+                await withCheckedContinuation { bookPullsFinished = $0 }
+            }
+            try await performLaunchPull()
+        }
+        launchPullTask = task
+        try await task.value
+    }
+
+    private func performLaunchPull() async throws {
         let attempt = LaunchPullAttempt()
         reloadUnreadableLocalFiles()
         knownBookFolders = []
@@ -207,11 +227,10 @@ public actor SyncEngine: ProgressSyncService {
             catch { attempt.record(error); if firstError == nil { firstError = error } }
         }
         do { try await refillQuarantinedBookData(attempt) } catch { attempt.record(error); if firstError == nil { firstError = error } }
-        do { try reconcileLinks() } catch { attempt.record(error); if firstError == nil { firstError = error } }
+        localIssues.launchPersistenceFailures = attempt.localIssuePaths
+        do { try reconcileLinks() } catch { if firstError == nil { firstError = error } }
         completeLocalRefills(sharedPullCompleted: sharedPullCompleted)
-        if !localIssues.unreadable.isEmpty || !localIssues.failedLinks.isEmpty || !localIssues.failedCopies.isEmpty {
-            attempt.record(SyncEngineError.unreadableLocalFile("launch pull"))
-        }
+        attempt.localIssuePaths.formUnion(localIssues.activePaths)
         if attempt.outcome == .completed {
             for (file, state) in attempt.rootStates
             where remoteStateRevisions[file] == attempt.rootRevisions[file]
@@ -219,7 +238,8 @@ public actor SyncEngine: ProgressSyncService {
                 remoteFileStates[file] = state
             }
         }
-        launchPullStatus = LaunchPullStatus(outcome: attempt.outcome, finishedAt: .now)
+        launchPullStatus = LaunchPullStatus(outcome: attempt.outcome, finishedAt: .now,
+                                            localIssuePaths: attempt.localIssuePaths.sorted())
         if let firstError { throw firstError }
     }
 
@@ -230,7 +250,7 @@ public actor SyncEngine: ProgressSyncService {
             for (key, var record) in records {
                 record.remote = nil
                 record.fingerprint = nil
-                try persist(record, for: key)
+                try LaunchPullAttempt.cache("progress/\(key).json", on: attempt) { try persist(record, for: key) }
             }
             knownBookFolders.insert("progress")
             return
@@ -240,7 +260,7 @@ public actor SyncEngine: ProgressSyncService {
         for (key, var record) in records where !paths.contains(remotePath("progress/\(key).json")) {
             record.remote = nil
             record.fingerprint = nil
-            try persist(record, for: key)
+            try LaunchPullAttempt.cache("progress/\(key).json", on: attempt) { try persist(record, for: key) }
         }
         for item in items where !item.isFolder && item.name.hasSuffix(".json") {
             let key = String(item.name.dropLast(5))
@@ -257,7 +277,7 @@ public actor SyncEngine: ProgressSyncService {
                 record.remote = remote
                 record.fingerprint = fingerprint
                 if record.local == nil { record.local = remote.value }
-                try persist(record, for: key)
+                try LaunchPullAttempt.cache("progress/\(key).json", on: attempt) { try persist(record, for: key) }
             } catch CloudError.offline {
                 attempt.record(CloudError.offline)
                 if let firstError { throw firstError }
@@ -272,7 +292,17 @@ public actor SyncEngine: ProgressSyncService {
     public func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? {
         let key = bookKey.rawValue
         try validateComponent(key)
+        while let launchPullTask { _ = try? await launchPullTask.value }
+        try Task.checkCancellation()
         if localIssues.blocks("progress/\(key).json") { return nil }
+        activeBookPulls += 1
+        defer {
+            activeBookPulls -= 1
+            if activeBookPulls == 0 {
+                bookPullsFinished?.resume()
+                bookPullsFinished = nil
+            }
+        }
         let bytes: Data?
         do { bytes = try await readIfPresent(remotePath("progress/\(key).json")) }
         catch CloudError.offline { return nil }
