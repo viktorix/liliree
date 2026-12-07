@@ -29,6 +29,7 @@ public actor SyncEngine: ProgressSyncService {
     var remoteFileStates: [SharedSyncFile: RemoteFileState] = [:]
     var remoteStateRevisions: [SharedSyncFile: UUID] = [:]
     var activeRootWrites: [SharedSyncFile: Int] = [:]
+    private let waitForFlushDebounce: @Sendable (Duration) async throws -> Void
     private var flushTask: Task<Void, any Error>?
 
     /// Flush callers within this two-second window share one awaited push. This is a
@@ -41,9 +42,11 @@ public actor SyncEngine: ProgressSyncService {
                       localDirectory: localDirectory, quarantineMoveFailures: [])
     }
 
-    // Internal initializer supports deterministic disk-failure tests without changing the public API.
+    // Internal dependencies let tests control disk failures and the debounce wait.
     init(storage: any CloudFileService, configuration: SyncConfiguration,
-         device: DeviceIdentity, localDirectory: URL, quarantineMoveFailures: Set<String>) throws {
+         device: DeviceIdentity, localDirectory: URL, quarantineMoveFailures: Set<String>,
+         waitForFlushDebounce: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) throws {
+        self.waitForFlushDebounce = waitForFlushDebounce
         self.quarantineMoveFailures = quarantineMoveFailures
         self.storage = storage
         self.configuration = configuration
@@ -122,7 +125,7 @@ public actor SyncEngine: ProgressSyncService {
         if let flushTask { return try await flushTask.value }
         let task = Task {
             defer { flushTask = nil }
-            try await Task.sleep(for: Self.flushDebounce)
+            try await waitForFlushDebounce(Self.flushDebounce)
             try await self.pushPending()
         }
         flushTask = task

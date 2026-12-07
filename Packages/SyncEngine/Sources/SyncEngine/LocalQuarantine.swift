@@ -22,14 +22,14 @@ enum LocalQuarantine {
         return result
     }
 
-    static func move(_ path: String, directory: URL, failMoves: Set<String>) throws -> String {
+    static func move(_ path: String, directory: URL, failMoves: Set<String>, now: Date = .now) throws -> String {
         if failMoves.contains(path) { throw SyncEngineError.unreadableLocalFile(path) }
         let source = directory.appendingPathComponent(path)
         let kind = path == "shared.json" ? "root" : String(path.split(separator: "/")[0])
         let key = source.deletingPathExtension().lastPathComponent
         let destinationDirectory = directory.appendingPathComponent("quarantine/\(kind)", isDirectory: true)
         try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        var timestamp = Date.now
+        var timestamp = now
         var destination: String
         repeat {
             destination = "quarantine/\(kind)/\(key).\(SyncJSON.dateString(timestamp)).json"

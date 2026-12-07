@@ -75,7 +75,10 @@ struct EngineTests {
         #expect(try await engine.pullOnOpen(for: BookKey(rawValue: "book")) == nil)
         try await fixture.put(position())
         #expect(try await engine.pullOnOpen(for: BookKey(rawValue: "book")) == nil)
-        #expect(try await engine.progress(for: BookKey(rawValue: "book")) != nil)
+        #expect(try await engine.progress(for: BookKey(rawValue: "book")) == position())
+        try await fixture.mock.deleteItem(at: path("book"))
+        #expect(try await engine.pullOnOpen(for: BookKey(rawValue: "book")) == nil)
+        #expect(try await engine.progress(for: BookKey(rawValue: "book")) == position())
     }
 
     @Test func durableQueueAndOfflineRetry() async throws {
@@ -361,6 +364,8 @@ actor RecordingStorage: CloudFileService {
         await withCheckedContinuation { readObserver = $0 }
     }
     func resumeRead() { pausedRead?.resume(); pausedRead = nil }
+    private var listingDateOffset: TimeInterval = 0
+    func advanceListingDates() { listingDateOffset += 60 }
     private var listingMode = ListingMode.normal
     init(_ mock: MockCloudFileService) { self.mock = mock }
     func resetCounts() { reads = []; lists = []; writes = [] }
@@ -376,6 +381,7 @@ actor RecordingStorage: CloudFileService {
         try checkFailure(.list, at: path)
         return try await mock.listFolder(at: path).map { item in
             var item = item
+            item.modifiedAt = item.modifiedAt?.addingTimeInterval(listingDateOffset)
             if listingMode != .normal { item.etag = nil }
             if listingMode == .noValidators || listingMode == .emptyETag { item.modifiedAt = nil }
             if listingMode == .emptyETag { item.etag = "" }
