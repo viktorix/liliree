@@ -1,0 +1,191 @@
+import Core
+import Foundation
+import XCTest
+@testable import CloudClient
+
+/// Uses the production CloudClient transports. Direct DAV is only for ownership
+/// of the scratch collection, since CloudClient does not delete folders.
+final class LiveNextcloudChecks: XCTestCase {
+    func testConditionalSyncWrites() async throws {
+        #if os(macOS)
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["CI"] == nil, environment["GITHUB_ACTIONS"] == nil else {
+            throw XCTSkip("Live Nextcloud checks are disabled in CI.")
+        }
+        guard LiveSettings.requiredVariables.allSatisfy({ !(environment[$0] ?? "").isEmpty }) else {
+            throw XCTSkip("Set LILIREE_LIVE_URL, LILIREE_LIVE_USER, LILIREE_LIVE_APP_PASSWORD and LILIREE_LIVE_FOLDER.")
+        }
+        try await LiveSettings(environment: environment).run()
+        #else
+        throw XCTSkip("Live Nextcloud checks run only in a local macOS SwiftPM test process.")
+        #endif
+    }
+}
+
+private struct LiveSettings: Sendable {
+    static let requiredVariables = [
+        "LILIREE_LIVE_URL", "LILIREE_LIVE_USER", "LILIREE_LIVE_APP_PASSWORD", "LILIREE_LIVE_FOLDER"
+    ]
+
+    let account: CloudAccount
+    let credential: NextcloudCredential
+    let parent: DAVPath
+
+    init(environment: [String: String]) throws {
+        guard let rawURL = environment["LILIREE_LIVE_URL"], let url = URL(string: rawURL),
+              let server = try? NextcloudSupport.normalizeServer(url),
+              let user = environment["LILIREE_LIVE_USER"], DAVPath.isValidComponent(user), !user.contains(":"),
+              let password = environment["LILIREE_LIVE_APP_PASSWORD"], !password.isEmpty,
+              let rawParent = environment["LILIREE_LIVE_FOLDER"], let parent = try? DAVPath(rawParent),
+              !parent.components.isEmpty,
+              !parent.components.contains(where: { $0.lowercased() == ".liliree" }) else {
+            throw LiveFailure.configuration
+        }
+        account = CloudAccount(provider: .nextcloud, serverURL: server, loginName: user)
+        credential = NextcloudCredential(userID: user, appPassword: password)
+        self.parent = parent
+    }
+
+    func run() async throws {
+        let name = "liliree-live-" + UUID().uuidString.lowercased()
+        let directory = parent.value + "/" + name
+        let configuration = try SyncConfiguration(folderPath: directory)
+        let cloud = try CloudClient(account: account, syncConfiguration: configuration,
+                                    credentials: LiveCredentials(credential: credential))
+        let collection = try ScratchCollection(account: account, credential: credential, folder: DAVPath(directory))
+
+        print("Live Nextcloud checks | \(name)")
+        print("Result | Check")
+        // An exact 201 proves this run owns the new folder. Existing folders are
+        // never reused or deleted, even if the server reports a name collision.
+        guard (try? await collection.status(for: "MKCOL")) == 201 else {
+            print("FAIL | Create scratch folder")
+            throw LiveFailure.setup
+        }
+
+        let outcomes = await checkFiles(using: cloud, directory: directory)
+        // A separate task keeps cleanup alive if the test task was cancelled.
+        let cleaned = await Task.detached {
+            for _ in 0..<2 {
+                if let status = try? await collection.status(for: "DELETE"),
+                   (200..<300).contains(status) || status == 404 { return true }
+            }
+            return false
+        }.value
+        for (label, passed) in outcomes {
+            print("\(passed ? "PASS" : "FAIL") | \(label)")
+        }
+        print("\(cleaned ? "PASS" : "FAIL") | Delete scratch folder")
+
+        if !cleaned { throw LiveFailure.cleanup }
+        if outcomes.contains(where: { !$0.1 }) { throw LiveFailure.checks }
+    }
+
+    private func checkFiles(using cloud: CloudClient, directory: String) async -> [(String, Bool)] {
+        let file = directory + "/state.json"
+        let first = Data(#"{"value":1}"#.utf8)
+        let second = Data(#"{"value":2}"#.utf8)
+        let unwanted = Data(#"{"value":3}"#.utf8)
+
+        let originalETag = try? await cloud.writeFile(first, to: file, condition: .ifAbsent)
+        var updatedETag: String?
+        var staleRejected = false
+        if let originalETag, !originalETag.isEmpty {
+            updatedETag = try? await cloud.writeFile(second, to: file, condition: .ifMatch(originalETag))
+            if let updatedETag, !updatedETag.isEmpty, updatedETag != originalETag {
+                staleRejected = await matches(.preconditionFailed(path: file)) {
+                    _ = try await cloud.writeFile(unwanted, to: file, condition: .ifMatch(originalETag))
+                }
+            }
+        }
+
+        let currentBytes = updatedETag == nil ? first : second
+        let stalePreserved = (try? await cloud.readFile(at: file)) == currentBytes
+        let createRejected = await matches(.preconditionFailed(path: file)) {
+            _ = try await cloud.writeFile(unwanted, to: file, condition: .ifAbsent)
+        }
+        let createPreserved = (try? await cloud.readFile(at: file)) == currentBytes
+
+        let missingParent = directory + "/missing-parent"
+        let missingNested = missingParent + "/state.json"
+        let parentRejected = await matches(.preconditionFailed(path: missingNested)) {
+            _ = try await cloud.writeFile(first, to: missingNested, condition: .ifMatch(originalETag ?? "\"absent\""))
+        }
+        let parentStillMissing = await matches(.notFound(path: missingParent)) {
+            _ = try await cloud.listFolder(at: missingParent)
+        }
+        let missingFile = directory + "/missing.json"
+        let missingRead = await matches(.notFound(path: missingFile)) {
+            _ = try await cloud.readVersionedFile(at: missingFile)
+        }
+
+        return [
+            ("PUT returns an ETag", originalETag?.isEmpty == false),
+            ("Stale If-Match returns preconditionFailed and preserves the file", staleRejected && stalePreserved),
+            ("If-None-Match: * returns preconditionFailed and preserves the file", createRejected && createPreserved),
+            ("Current If-Match writes new bytes and returns a new ETag",
+             updatedETag?.isEmpty == false && updatedETag != originalETag && stalePreserved),
+            ("Missing parent returns preconditionFailed without creating a folder", parentRejected && parentStillMissing),
+            ("Missing file read returns notFound", missingRead)
+        ]
+    }
+
+    private func matches(_ expected: CloudError, _ operation: () async throws -> Void) async -> Bool {
+        do { try await operation(); return false }
+        catch { return error as? CloudError == expected }
+    }
+}
+
+private struct LiveCredentials: NextcloudCredentialStore {
+    let credential: NextcloudCredential
+
+    func load(_ account: CloudAccount) -> NextcloudCredential? { credential }
+    func save(_ credential: NextcloudCredential, for account: CloudAccount) {}
+    func remove(_ account: CloudAccount) {}
+}
+
+private struct ScratchCollection: Sendable {
+    let url: URL
+    let authorization: String
+
+    init(account: CloudAccount, credential: NextcloudCredential, folder: DAVPath) throws {
+        let root = account.serverURL.appending(path: "remote.php/dav/files", directoryHint: .isDirectory)
+        let components = [credential.userID] + folder.components
+        url = components.reduce(root) { $0.appending(component: $1, directoryHint: .notDirectory) }
+        authorization = "Basic " + Data((account.loginName + ":" + credential.appPassword).utf8).base64EncodedString()
+    }
+
+    func status(for method: String) async throws -> Int {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 20
+        configuration.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue(authorization, forHTTPHeaderField: "Authorization")
+        let (_, response) = try await session.data(for: request)
+        return (response as? HTTPURLResponse)?.statusCode ?? 0
+    }
+}
+
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private enum LiveFailure: Error, LocalizedError {
+    case configuration, setup, checks, cleanup
+
+    var errorDescription: String? {
+        switch self {
+        case .configuration: "Use an HTTPS Nextcloud URL, a WebDAV user ID, and an existing dedicated test parent outside the sync folder."
+        case .setup: "The server did not confirm creation of the new scratch folder."
+        case .checks: "One or more live Nextcloud checks failed. See the result table."
+        case .cleanup: "Scratch cleanup failed. Remove only the generated folder named in the result table."
+        }
+    }
+}
