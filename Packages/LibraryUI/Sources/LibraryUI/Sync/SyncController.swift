@@ -326,14 +326,19 @@ public final class SyncController {
     /// Applies the synced library folder list after a launch pull. The first time on this
     /// device and account, its folders are merged with the synced ones (see `LibraryFolderSync`).
     public func applyLibraryFolders(to library: LibraryStore) async {
+        // One engine throughout: the one that says whether library.json is there is the one
+        // the list is saved to.
         guard let accountEngine else { return }
+        let engine = accountEngine.engine
         let account = accountEngine.account
         let folder = accountEngine.configuration.folderPath
         let joined = directory.hasJoinedFolderSync(account, folderPath: folder)
         let outcome = await LibraryFolderSync.afterLaunch(
-            library: library, sync: accountEngine.engine, joined: joined,
-            syncFolder: accountEngine.configuration.folderPath
-        ) { await self.remoteState(of: .library) }
+            library: library, sync: engine, joined: joined, syncFolder: folder
+        ) { await Self.remoteState(of: .library, from: engine) }
+        // The sync folder or account changed meanwhile: this result belongs to the old folder.
+        // Don't mark it joined, or show its skips; the new engine's pull applies its own list.
+        guard self.accountEngine?.engine as AnyObject === engine as AnyObject else { return }
         // Not saved: the next launch merges again, which only adds folders.
         if outcome.joined, !joined { try? directory.markJoinedFolderSync(account, folderPath: folder) }
         skippedFolders = outcome.skipped
@@ -352,10 +357,15 @@ public final class SyncController {
     /// completed launch pull (or wrote it since). `.unknown` while signed out, before a completed
     /// pull, or after a failed write: callers then leave both sides alone.
     public func remoteState(of file: SharedSyncFile) async -> RemoteFileState {
-        guard let accountEngine else { return .unknown }
-        let state = await accountEngine.engine.remoteState(ofSharedFile: file)
-        // "Absent" decides to publish over whatever another device has: only with a completed pull.
-        if state == .absent, await accountEngine.engine.lastLaunchPull().outcome != .completed { return .unknown }
+        guard let engine = accountEngine?.engine else { return .unknown }
+        return await Self.remoteState(of: file, from: engine)
+    }
+
+    /// Both answers from the same engine, read once. "Absent" decides to publish over whatever
+    /// another device has: it counts only with a completed pull.
+    private static func remoteState(of file: SharedSyncFile, from engine: any ProgressSyncService) async -> RemoteFileState {
+        let state = await engine.remoteState(ofSharedFile: file)
+        if state == .absent, await engine.lastLaunchPull().outcome != .completed { return .unknown }
         return state
     }
 
