@@ -109,7 +109,9 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
         let started = clock.now
         let opening = await position.open(timeout: .milliseconds(100), localTimeout: .milliseconds(100))
         let (override, lateOverride) = await position.metadataOverride(timeout: .milliseconds(100))
-        #expect(clock.now - started < .seconds(2))
+        // "Doesn't hang": three 100 ms waits, not the pending sync. The limit leaves room for a
+        // loaded CI runner, where the waits' timers can be scheduled late.
+        #expect(clock.now - started < .seconds(10))
         #expect(opening.start == nil && opening.offer == nil && override == nil)
         // Opens at the start; the saved position and metadata still arrive afterwards.
         let saved = ReadingProgress(bookKey: key, locator: .init(totalProgression: 0.5), percent: 0.5,

@@ -62,6 +62,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = await makeCloud()
         let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
         await phone.setAccount(account, books: [])
+        await phone.launchPull?.value
         let phoneLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "phone-library"))
         var edited: [[String]] = []
         phoneLibrary.onFoldersEdited = { edited.append($0) }
@@ -90,6 +91,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = await makeCloud()
         let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
         await phone.setAccount(account, books: [])
+        await phone.launchPull?.value
         let phoneLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "phone-library"))
         await phoneLibrary.addFolder("/Books")
         await phone.applyLibraryFolders(to: phoneLibrary)
@@ -121,6 +123,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = await makeCloud()
         let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
         await phone.setAccount(account, books: [])
+        await phone.launchPull?.value
         let phoneLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "phone-library"))
         await phoneLibrary.addFolder("/Books")
         await phoneLibrary.addFolder("/Comics")
@@ -214,6 +217,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         // The iPad syncs through /Shared with /Comics.
         let tablet = makeController(cloud: cloud, root: root.appending(path: "tablet"), deviceID: tabletID)
         await tablet.setAccount(account, books: [])
+        await tablet.launchPull?.value
         let tabletLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "tablet-library"))
         await tabletLibrary.addFolder("/Comics")
         try await tablet.changeSyncFolder(to: "/Shared", libraryFolders: tabletLibrary.folders)
@@ -225,6 +229,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         // The iPhone joined /.liliree with /Books, and has a book downloaded.
         let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
         await phone.setAccount(account, books: [])
+        await phone.launchPull?.value
         let phoneLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "phone-library"))
         await phoneLibrary.addFolder("/Books")
         await phone.applyLibraryFolders(to: phoneLibrary)
@@ -250,6 +255,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = await makeCloud()
         let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
         await phone.setAccount(account, books: [])
+        await phone.launchPull?.value
         let library = makeLibrary(cloud: cloud, root: root.appending(path: "library"))
         await library.addFolder("/Books")
         await phone.applyLibraryFolders(to: library)
@@ -329,6 +335,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         // Another device, from before this rule, has a library folder inside the sync folder.
         let tablet = makeController(cloud: cloud, root: root.appending(path: "tablet"), deviceID: tabletID)
         await tablet.setAccount(account, books: [])
+        await tablet.launchPull?.value
         let tabletLibrary = makeLibrary(cloud: cloud, root: root.appending(path: "tablet-library"))
         await tabletLibrary.addFolder("/.liliree/Books")
         await tablet.applyLibraryFolders(to: tabletLibrary)
@@ -359,6 +366,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = await makeCloud()
         let phone = makeController(cloud: cloud, root: root.appending(path: "phone"))
         await phone.setAccount(account, books: [])
+        await phone.launchPull?.value
         let library = makeLibrary(cloud: cloud, root: root.appending(path: "library"))
         await library.addFolder("/Books")
         // Set up before the rule: the sync folder became a library folder.
@@ -460,6 +468,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         await cloud.addFolder("/Sync")
         let controller = makeController(cloud: cloud, root: root)
         await controller.setAccount(account, books: [])
+        await controller.launchPull?.value
         await #expect(throws: SyncFolderError.self) { try await controller.validateSyncFolder("/", libraryFolders: []) }
         await #expect(throws: SyncFolderError.self) { try await controller.validateSyncFolder("/a/../b", libraryFolders: []) }
         await #expect(throws: CloudError.endToEndEncrypted(path: "/Private")) { try await controller.validateSyncFolder("/Private", libraryFolders: []) }
@@ -481,11 +490,13 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = MockCloudFileService()
         let controller = makeController(cloud: cloud, root: root)
         await controller.setAccount(account, books: [])
+        await controller.launchPull?.value
         let library = makeLibrary(cloud: cloud, root: root.appending(path: "library"))
         library.syncFolder = { controller.configuration?.folderPath }
         await library.addFolder("/Books")
         #expect(SyncController.syncFolderProblem("/Books/Liliree", libraryFolders: library.folders) == nil)
         try await controller.changeSyncFolder(to: "/Books/Liliree", libraryFolders: library.folders)
+        await controller.launchPull?.value
         #expect(controller.configuration?.folderPath == "/Books/Liliree")
         try await controller.service.save(progress(0.4))
         await controller.flush()
@@ -500,9 +511,11 @@ private func progress(_ percent: Double) -> ReadingProgress {
         await cloud.addFolder("/Sync")
         let controller = makeController(cloud: cloud, root: root)
         await controller.setAccount(account, books: [])
+        await controller.launchPull?.value
         try await controller.service.save(progress(0.3))
 
         try await controller.changeSyncFolder(to: "/Sync", libraryFolders: [])
+        await controller.launchPull?.value
         // The old engine uploaded before it was dropped.
         let old = String(decoding: try await cloud.readFile(at: "/.liliree/progress/\(key.rawValue).json"), as: UTF8.self)
         #expect(old.contains("0.3"))
@@ -521,6 +534,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         // The next launch keeps the chosen folder.
         let relaunched = makeController(cloud: cloud, root: root)
         await relaunched.setAccount(account, books: [])
+        await relaunched.launchPull?.value
         #expect(relaunched.configuration?.folderPath == "/Sync")
         #expect(try await relaunched.service.progress(for: key)?.percent == 0.6)
     }
@@ -529,6 +543,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = MockCloudFileService()
         let controller = makeController(cloud: cloud, root: root)
         await controller.setAccount(account, books: [])
+        await controller.launchPull?.value
         try await controller.service.save(progress(0.3))
         await #expect(throws: CloudError.self) { try await controller.changeSyncFolder(to: "/Private/Sync", libraryFolders: []) }
         #expect(controller.configuration?.folderPath == "/.liliree")
@@ -539,6 +554,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         let cloud = MockCloudFileService()
         let controller = makeController(cloud: cloud, root: root)
         await controller.setAccount(account, books: [])
+        await controller.launchPull?.value
         #expect(controller.configuration?.syncTypography == false)
         try controller.setSyncTypography(true)
         #expect(controller.configuration?.syncTypography == true)
@@ -546,6 +562,7 @@ private func progress(_ percent: Double) -> ReadingProgress {
         // Changing the folder keeps the toggle.
         await cloud.addFolder("/Sync")
         try await controller.changeSyncFolder(to: "/Sync", libraryFolders: [])
+        await controller.launchPull?.value
         #expect(controller.configuration?.syncTypography == true)
     }
 }
