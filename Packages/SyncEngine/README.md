@@ -26,34 +26,30 @@ existing positions stay in place for the resume prompt on open. Accepting a prom
 means saving the selected remote position with a fresh timestamp. Declining does
 not persist a dismissal. Same-device positions do not prompt.
 
-After awaiting `pullOnLaunch()`, ask `lastLaunchPull()` whether this engine's last
-launch pull completed. Returning normally alone does not establish that the cache
-is current. `.completed` is the only outcome that means the cache matches the
-server as of `finishedAt`. Every other outcome means callers must not treat absence
-as final. The status starts at `.notRun` with a nil finish date, lives only in
-memory, and records a finish date on both normal and throwing returns.
+After awaiting `pullOnLaunch()` or `retryLaunchPull()`, read `lastLaunchPull()`.
+The outcome starts at `.notRun`. Each finished attempt records its server outcome
+and finish time in memory. `.completed` establishes server presence and absence
+as of that attempt. Check `localIssuePaths` for active local cache and re-link
+failures, and use `hasSyncedData(for:)` before treating a book as empty.
 
-Completion covers the progress listing and its triggered reads; the root listing
-and library/settings/collections reads; the device heartbeat (versioned read and
-write, or its throttle decision); and the `devices/`, `markers/`, `metadata/` and
-`links/` listings and triggered reads. Fingerprint hits and server-confirmed
-missing paths count as successful steps. Any offline error makes the outcome
-`.offline`, even after another error or if connectivity recovers before return.
-Other failures make it `.incomplete`, including isolated unreadable links and
-blocked local files. Quarantine refill reads and link reconciliation also count
-when needed. Existing error behavior remains: offline is handled normally,
-independent link failures are isolated, and other errors still throw.
+Server checks include triggered reads and listings for progress, shared files,
+devices, markers, metadata and links, and any quarantine refill reads. A heartbeat
+uses the existing throttle and conditional write rules. A disk failure can leave
+a heartbeat pending or prevent it from staging. Offline errors yield `.offline`
+and take precedence over other server or remote payload errors, which yield
+`.incomplete`. Local failures report relative store paths. They do not stop
+unrelated reads or make the server outcome incomplete.
 
-`remoteState(ofSharedFile:)` reports `.present` or `.absent` from the root listing
-of the last **completed** launch pull. Before one completes, every file is
-`.unknown`. Failed pulls never publish their partial listings; an earlier completed
-listing remains the source of file states, so use `lastLaunchPull()` to establish
-whether the latest pull was current. Cached values and queued local saves do not
-prove server presence. A successful shared-file PUT sets that file to `.present`;
-an in-flight or failed upload (including a failed read before writing) makes it
-`.unknown`. Each file is independent. A concurrent upload's answer cannot be
-replaced by an earlier root listing. These answers are also memory-only and add no
-network requests. A write alone never changes the launch pull status.
+Retry on the existing engine. Concurrent launch refresh requests await one task.
+Launch refreshes and book-open pulls wait for one another. A retry can run when
+the last pull completed but a particular shared file has an unknown state.
+
+`remoteState(ofSharedFile:)` can publish a root listing only after a completed
+server check. A root refresh that fails to update its cache reports `.unknown`.
+Failed server checks leave the previous root observation in place, so callers must
+check `lastLaunchPull()` before treating absence as final. An upload makes its
+state unknown from the first version check until a successful PUT establishes
+presence. The upload revision prevents a listing from replacing that state.
 
 Await `flush()` on pause, background, and close (with the App's background execution
 time if needed). Calls share a **two-second bounded coalescing window**, including

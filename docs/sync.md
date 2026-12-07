@@ -159,6 +159,20 @@ reads in the cache; it does not roll the entire launch back.
 7. Finish any book links (section 7).
 8. Offline: return without an offline error, keep cached data and queued work, and still finish book links from what's on the device.
 
+After the launch refresh, `lastLaunchPull()` reports the server outcome and a
+finish time. A pull with a server or remote-data error is `.incomplete`. Any
+offline error takes precedence. `.completed` means the server checks finished,
+and `localIssuePaths` separately lists active cache, link and copy failures by
+path inside the local sync store. Quarantine archives remain available through
+the engine's local diagnostics.
+
+Call `retryLaunchPull()` on the current engine to refresh after a failed pull or
+an unknown shared-file state. Concurrent launch refreshes await the same work.
+A launch refresh waits for active book-open pulls, and book-open pulls that
+arrive during a launch refresh wait for it to finish. A failed retry preserves
+earlier successful reads. The App should read the new outcome before applying
+shared state or settling a pending re-link check.
+
 Reading stats normally stay on demand: `sessions(for:)` lists the book's stats
 folder and reads each device file. Quarantined stats and identities can add recovery
 reads during launch. See [request counts](#13-request-counts).
@@ -320,11 +334,13 @@ Otherwise, with candidates, the App asks, with one row per candidate ("Continue 
 3. Opening a book with a pending key shows the question instead of the reader. The reader doesn't open, and so can't save a position for the new key, until you answer. A save would make the new key look like it has data and change the outcome.
 4. **Start Fresh** calls nothing and opens the book. Choosing a candidate calls `relink(newKey, continuing:)`, then opens the book at `progress(for: newKey)`, which the engine has already copied forward. **Cancel** leaves the book closed, and the question comes back the next time you open it, including after a restart.
 
-**Downloaded before the launch pull finishes.** Candidates come from the engine's cache, which the launch pull fills. "No candidates" is final only when that cache is current: the account engine's `lastLaunchPull()` is `.completed`, meaning every listing and read of its launch pull in this session reached the server. `.offline` (any step couldn't reach the server, even the last one), `.incomplete` (a step failed) and `.notRun` aren't current. The status lives in the engine's memory, so each new engine (launch, sign-in, sync folder change) starts at `.notRun`. The App doesn't ask the server itself.
+**When a lookup can settle.** For a signed-in account, an empty candidate list settles a key only after the engine's last launch pull reports `.completed`. This means the server checks finished. The same result reports local cache failures separately in `localIssuePaths`. The engine refuses to return candidates while an active failure in progress, markers, metadata, stats, identities, links, or `shared.json` could hide an earlier key. Settings share `shared.json` with sync bookkeeping, so a failure writing that file also blocks the lookup. Historical quarantine archives alone do not block it. When a lookup fails, the App asks and keeps the key pending until the lookup succeeds or you choose Start Fresh.
+
+**Downloaded before the launch pull finishes.** Candidates come from the cache the launch pull fills. An empty list with `.offline`, `.incomplete` or `.notRun` leaves the key pending. Each new engine starts at `.notRun`.
 
 1. You open a book on a new device, or while the pull is slow or offline. The download gives it a new key, and the check finds no candidates yet. The key stays pending.
 2. Opening waits up to 3 seconds for the pull (as `pullOnOpen` does), then checks again. If the pull still hasn't finished, the book opens without asking, and the key stays pending.
-3. When the next launch pull finishes, pending keys are checked again in the background. No candidates now settles the key. A unique strong match continues automatically only if the new key still has no synced data. Anything else waits for the question at the next open.
+3. When the next launch pull finishes, pending keys are checked again in the background. A successful lookup with no candidates settles the key once the server checks are complete. A unique strong match continues automatically only if the new key still has no synced data. Anything else waits for the question at the next open.
 4. If you read the book in the meantime, the new key has data, so it never continues automatically. The next open asks, and you choose between where you are now (Start Fresh) and the earlier copy.
 
 Signed out, the same rules run against the signed-out engine. It never pulls, so its local candidates are final: only this device's earlier copies can match. Its `hasSyncedData` stays conservative without a launch scan, so matches there ask rather than continue automatically. When an account's engine couldn't start and the signed-out engine stands in, its results aren't final for that account.
@@ -372,6 +388,8 @@ MoonImport is still a placeholder: it cannot read Moon+ files yet. Core defines 
 | Discards an unreadable local cache file | It moves the original unchanged to `quarantine/`, then starts an empty, writable entry. Server data refills on a successful launch. Unsynced changes in the unreadable file may be unavailable. If the move fails, that original path stays blocked and launch retries; other books can still save. |
 | Deletes quarantined files | They're kept for inspection. |
 | Writes another device's stats or device file | Writes are restricted to this device's ID. Reusing the same ID for two installations breaks that separation; conflicts still re-read and merge stats or compare heartbeat time. The App keeps the ID in a this-device-only Keychain item, so a backup restored onto another device doesn't copy it. |
+| Publishes server absence from a partial launch listing | Only a completed server check can publish a root listing. Root cache failures keep the affected file unknown. An active write or a write that overlapped the listing prevents that listing from superseding its state. |
+| Returns a re-link candidate list when a local problem could hide an earlier key | A `.completed` launch records that the server checks finished. Local failures are reported separately, and candidate lookups fail while an affected cache or link could hide a match. The App keeps the key pending after a lookup error. |
 | Saves a position under a stand-in device ID | Until the device ID can be read (before the first unlock after a restart), no engine runs and saves wait. They're stored with the real ID once it's readable. |
 | Changes or deletes an earlier key's files when relinking | Relinking only copies forward. |
 | Requires a guessed match to recover a changed book | Candidate ranking and conservative data checks let the App require confirmation whenever a match is uncertain. Automatic selection remains an App responsibility. |
@@ -486,6 +504,11 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | Launch restores absent local positions but preserves existing positions | `EngineTests.saveFlushRestoresOnAnotherDevice`; `EngineTests.lastWriteWinsBothDirectionsAndPreservesLocalForPrompt` |
 | Root, device, marker, metadata and link reads track changes | `LaunchStateTests.sharedFingerprintsReadChangesAndPersistAfterUploads`; `SharedStateTests.launchCountsIncludeHeartbeatAndSharedFiles` |
 | A partial network failure can retain earlier successful launch reads | `AppendixTests.partialLaunchKeepsSuccessfulReadsAcrossRestart` |
+| A retry can complete after offline; partial root listings remain unpublished | `LaunchPullStatusTests.offlineInAnyLaunchStepIsRecordedEvenAfterRecovery`; `LaunchPullStatusTests.failedPullDoesNotPublishItsPartialRootListing` |
+| A retry shares an active launch refresh and waits for an active book-open pull | `LaunchPullStatusTests.retryJoinsAnInFlightLaunch`; `LaunchPullStatusTests.retryWaitsForAnInFlightBookPull` |
+| A local root-cache write failure leaves that file unknown until it can be cached | `LaunchPullStatusTests.rootCacheWriteFailureLeavesItsStateUnknown` |
+| A retry cannot replace root state during a write, including its version check | `LaunchPullStatusTests.writeDuringPullCannotBeReplacedByEarlierAbsentListing`; `LaunchPullStatusTests.retryDuringWritePreflightKeepsRootUnknownUntilWriteFinishes` |
+| Repeated local failures report their paths, preserve uncertainty for affected books, and allow server completion | `LaunchPullStatusTests.repeatingBlockedLocalFileDoesNotBlockServerCompletion`; `LaunchPullStatusTests.blockedCopyAndCacheWriteReportRelativePaths` |
 | Heartbeat writes only its own file and throttles across restart until over 24 hours or a name change | `LaunchStateTests.concurrentLaunchesWriteIndependentDeviceFiles`; `LaunchStateTests.heartbeatThrottlesAcrossRestartAndRefreshesName` |
 | Failed heartbeat persists and retries on launch or flush; newer server heartbeat wins | `SafetyTests.heartbeatConflictRetainsDurableQueueForFlushAndProtectsNewerDevice` |
 | Book open makes a fresh progress read and prompts only for newer, further-ahead, other-device progress; declining is not persisted | `EngineTests.openRules` |
@@ -553,6 +576,7 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | Errors count as "has data": ask, never auto-relink | `LibraryUITests.RelinkTests.aHasSyncedDataErrorAsks`; `LibraryUITests.RelinkTests.aCandidatesErrorAsksAndCanBeRetried` |
 | Start Fresh calls nothing; choosing a candidate relinks and opens at the copied position | `LibraryUITests.RelinkTests.startFreshCallsNothing`; `LibraryUITests.RelinkTests.choosingACandidateRelinksAndOpensAtTheCopiedPosition` |
 | No position is saved for the new key before the answer; an unanswered question comes back, also after a restart | `LibraryUITests.RelinkTests.noPositionIsSavedBeforeTheAnswer`; `LibraryUITests.RelinkTests.anUnansweredQuestionComesBackAfterARestart`; `LibraryUITests.RelinkTests.booksWithoutANewKeyOpenWithoutChecking` |
+| A completed server pull can still leave candidates unknown until the affected cache recovers; historical archives alone allow lookup | `LaunchPullStatusTests.failedCandidateCacheWriteRefusesLookupUntilRetry`; `LaunchPullStatusTests.rootCacheWriteFailureLeavesItsStateUnknown`; `LaunchPullStatusTests.repeatingBlockedLocalFileDoesNotBlockServerCompletion` |
 | "No candidates" settles only with a current cache; pending keys are checked again after the next pull | `LibraryUITests.RelinkTests.noMatchesBeforeTheLaunchPullStaysPending`; `LibraryUITests.RelinkTests.pendingKeyIsRecheckedAfterThePullAndAutoContinuesWhenStillEmpty`; `LibraryUITests.RelinkTests.readingBeforeThePullFinishesMakesTheNextOpenAsk` |
 | Only a `.completed` launch pull makes the cache current; `.offline`, `.incomplete` and `.notRun` settle no re-link key and publish no folder list; signed out, local results are final; a stand-in engine isn't | `LibraryUITests.LaunchPullStatusTests.aPullThatDidntCompleteSettlesNothingAndPublishesNothing`; `LibraryUITests.LaunchPullStatusTests.aCompletedPullSettlesNoMatches`; `LibraryUITests.LaunchPullStatusTests.anOfflinePullOnTheRealEngineSettlesNothingAndPublishesNothing`; `LibraryUITests.LaunchPullStatusTests.aServerErrorDuringThePullOnTheRealEngineIsIncomplete`; `LibraryUITests.LaunchPullStatusTests.signedOutResultsAreFinalWithoutAPull`; `LibraryUITests.RelinkTests.offlinePullDoesNotSettleNoMatches`; `LibraryUITests.RelinkTests.onlinePullMakesTheCacheCurrent`; `LibraryUITests.RelinkTests.signedOutNoMatchesSettles`; `LibraryUITests.RelinkTests.aFallbackEngineIsNotACurrentCache` |
 | The App's sync service forwards launch pull status and remote file state, answering `.notRun` / `.unknown` at once while no engine runs | `LibraryUITests.LaunchPullStatusTests.theProxyForwardsAndDoesntWaitWithoutAnEngine` |

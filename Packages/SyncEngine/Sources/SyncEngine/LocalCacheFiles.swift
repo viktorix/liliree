@@ -8,17 +8,19 @@ struct LocalFileIssues {
     var needsRefill: Set<String> = []
     var failedLinks: Set<String> = []
     var failedCopies: Set<String> = []
+    var launchPersistenceFailures: Set<String> = []
 
-    var paths: [String] { quarantined.union(unreadable).union(failedLinks).union(failedCopies).sorted() }
+    var activePaths: Set<String> { unreadable.union(failedLinks).union(failedCopies).union(launchPersistenceFailures) }
+    var paths: [String] { quarantined.union(activePaths).sorted() }
     func blocks(_ path: String) -> Bool { unreadable.contains(path) }
     func blocksLink(_ key: String) -> Bool { blocks("links/\(key).json") || failedLinks.contains("links/\(key).json") }
     func uncertain(_ key: String) -> Bool {
-        unreadable.contains("shared.json") || needsRefill.contains("shared.json") || needsRefill.contains {
+        activePaths.contains("shared.json") || needsRefill.contains("shared.json") || needsRefill.contains {
             URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent == key
         } || blocksReconciliation(key)
     }
     func blocksReconciliation(_ key: String) -> Bool {
-        unreadable.union(failedLinks).union(failedCopies).contains {
+        activePaths.contains {
             $0 != "shared.json" && URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent == key
         }
     }
@@ -116,7 +118,8 @@ extension SyncEngine {
 
     func completeLocalRefills(sharedPullCompleted: Bool) {
         for path in localIssues.needsRefill {
-            guard !localIssues.blocks(path) else { continue }
+            guard !localIssues.blocks(path), !localIssues.launchPersistenceFailures.contains(path),
+                  !localIssues.launchPersistenceFailures.contains("shared.json") else { continue }
             let key = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             let completed: Bool
             switch path.split(separator: "/").first {
@@ -148,7 +151,7 @@ extension SyncEngine {
         for path in paths where path.hasPrefix("identities/") && !localIssues.blocks(path) {
             let key = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             if shared.identities?[key] == nil, let identity = cachedIdentity(key) {
-                do { try await register([identity]) } catch { attempt.record(error); if firstError == nil { firstError = error } }
+                do { try await register([identity]) } catch { attempt.localIssuePaths.insert(path) }
             }
         }
         if let firstError { throw firstError }

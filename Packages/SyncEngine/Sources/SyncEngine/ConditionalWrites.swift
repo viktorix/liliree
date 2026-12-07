@@ -15,7 +15,8 @@ extension SyncEngine {
         catch CloudError.notFound { return nil }
     }
 
-    func writeConditionally(_ bytes: Data, to path: String, version: VersionedData?) async throws -> FileFingerprint? {
+    func writeConditionally(_ bytes: Data, to path: String, version: VersionedData?,
+                            launchAttempt: LaunchPullAttempt? = nil) async throws -> FileFingerprint? {
         let condition: WriteCondition
         if let version {
             if let etag = version.etag, !etag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -26,23 +27,14 @@ extension SyncEngine {
                 var paths = next.unprotectedWrites ?? []
                 if !paths.contains(path) { paths.append(path); paths.sort() }
                 next.unprotectedWrites = paths
-                try persistShared(next)
+                guard try LaunchPullAttempt.cache("shared.json", on: launchAttempt, { try persistShared(next) }) else {
+                    throw SyncEngineError.unreadableLocalFile("shared.json")
+                }
                 condition = .always
             }
         } else { condition = .ifAbsent }
-        let file = sharedFile(at: path)
-        if let file {
-            setRemoteState(.unknown, for: file)
-            activeRootWrites[file, default: 0] += 1
-        }
-        defer {
-            if let file {
-                activeRootWrites[file, default: 0] -= 1
-                remoteStateRevisions[file] = UUID()
-            }
-        }
         let etag = try await storage.writeFile(bytes, to: path, condition: condition)
-        if let file { setRemoteState(.present, for: file) }
+        if let file = sharedFile(at: path) { setRemoteState(.present, for: file) }
         return FileFingerprint(etag: etag)
     }
 
