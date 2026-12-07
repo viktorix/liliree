@@ -39,9 +39,12 @@ public protocol ProgressSyncService: Sendable {
     /// Refreshes synced state on launch. Remote progress can seed books without a local resume position.
     func pullOnLaunch() async throws
 
-    /// What the engine knows about its last launch pull. Only `.completed` means the
-    /// cache matches the server as of `finishedAt`; all other outcomes mean callers
-    /// must not treat absence as final. Defaults to `.notRun` with no finish date.
+    /// Runs the launch refresh on demand. Concurrent launch refresh requests share
+    /// or serialize their work. Defaults to no work for services without retry support.
+    func retryLaunchPull() async throws
+
+    /// Snapshot of the last finished launch refresh, including its server outcome and
+    /// local issue paths. Defaults to `.notRun` with no finish date or diagnostics.
     func lastLaunchPull() async -> LaunchPullStatus
 
     /// Server existence as of the last completed launch pull. `.unknown` means callers
@@ -114,6 +117,8 @@ public struct RelinkCandidate: Hashable, Sendable {
 }
 
 public extension ProgressSyncService {
+    func retryLaunchPull() async throws {}
+
     func lastLaunchPull() async -> LaunchPullStatus {
         LaunchPullStatus(outcome: .notRun)
     }
