@@ -29,23 +29,37 @@ struct AppendixTests {
         #expect(await restarted.library()?.folders == library.folders)
     }
 
-    @Test func firstFlushStartsTheCoalescingWindow() async throws {
+    @Test(.timeLimit(.minutes(1))) func firstFlushStartsTheCoalescingWindow() async throws {
         let fixture = try Fixture()
         defer { fixture.clean() }
-        let engine = try fixture.engine("a")
+        let debounce = ControlledDebounce()
+        let engine = try SyncEngine(storage: fixture.storage, configuration: .init(), device: .init(id: "a", name: "a"),
+                                    localDirectory: fixture.directory.appendingPathComponent("a"),
+                                    quarantineMoveFailures: [], waitForFlushDebounce: { await debounce.wait(for: $0) })
         try await engine.save(position())
-        let clock = ContinuousClock()
-        let firstStart = clock.now
+
         let first = Task { try await engine.flush() }
-        try await clock.sleep(until: firstStart + .milliseconds(1400))
-        let secondStart = clock.now
-        let second = Task { try await engine.flush() }
+        await debounce.waitUntilStarted()
+        #expect(await debounce.durations == [.seconds(2)])
+        #expect(await fixture.storage.writes.isEmpty)
+
+        let (joining, signal) = AsyncStream<Void>.makeStream()
+        let second = Task { try await joinFlush(on: engine, signal: signal) }
+        for await _ in joining { break }
+        await debounce.release()
         try await first.value
         try await second.value
 
-        #expect(clock.now - firstStart >= SyncEngine.flushDebounce)
-        #expect(clock.now - secondStart < SyncEngine.flushDebounce)
+        #expect(await debounce.durations == [SyncEngine.flushDebounce])
+        #expect(await fixture.storage.reads == [path("book")])
         #expect(await fixture.storage.writes == [path("book")])
+    }
+
+    private func joinFlush(on engine: isolated SyncEngine, signal: AsyncStream<Void>.Continuation) async throws {
+        // Signal from the engine's actor so it enters flush before any released push can run.
+        signal.yield(())
+        signal.finish()
+        try await engine.flush()
     }
 
     @Test func flushWritesEachKindInOrder() async throws {
@@ -245,17 +259,15 @@ struct AppendixTests {
         let oldBytes = Data("earlier unreadable bytes".utf8)
         let newBytes = Data("later unreadable bytes".utf8)
         try newBytes.write(to: original)
-        // Cover a contiguous interval of possible timestamps for the new archive.
-        let start = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970) + 1)
+        let start = Date(timeIntervalSince1970: 2_000)
+        let collision = start.addingTimeInterval(0.5)
         let end = start.addingTimeInterval(1)
         for offset in 0..<1_000 {
             let timestamp = SyncJSON.dateString(start.addingTimeInterval(Double(offset) / 1_000))
             try oldBytes.write(to: archives.appendingPathComponent("book." + timestamp + ".json"))
         }
-        Thread.sleep(forTimeInterval: max(0, start.addingTimeInterval(0.01).timeIntervalSinceNow))
-        try #require(Date.now < end)
-        let moved = try LocalQuarantine.move("progress/book.json", directory: directory, failMoves: [])
-        #expect(moved >= "quarantine/progress/book." + SyncJSON.dateString(end) + ".json")
+        let moved = try LocalQuarantine.move("progress/book.json", directory: directory, failMoves: [], now: collision)
+        #expect(moved == "quarantine/progress/book." + SyncJSON.dateString(end) + ".json")
         #expect(try Data(contentsOf: directory.appendingPathComponent(moved)) == newBytes)
         let earlier = try FileManager.default.contentsOfDirectory(at: archives, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent != URL(fileURLWithPath: moved).lastPathComponent }
@@ -314,5 +326,29 @@ struct AppendixTests {
         #expect(prompt?.percent == 0.8)
         #expect(prompt?.deviceID == "a")
         #expect(try await reader.progress(for: book)?.percent == 0.2)
+    }
+}
+
+private actor ControlledDebounce {
+    private(set) var durations: [Duration] = []
+    private var started: CheckedContinuation<Void, Never>?
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+
+    func wait(for duration: Duration) async {
+        durations.append(duration)
+        started?.resume()
+        started = nil
+        if !released { await withCheckedContinuation { waiters.append($0) } }
+    }
+
+    func waitUntilStarted() async {
+        if durations.isEmpty { await withCheckedContinuation { started = $0 } }
+    }
+
+    func release() {
+        released = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
     }
 }
