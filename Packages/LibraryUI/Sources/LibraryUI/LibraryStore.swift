@@ -158,11 +158,17 @@ public final class LibraryStore {
         save()
     }
 
-    /// Lists a folder's subfolders, for the folder picker.
-    public func subfolders(of path: String) async throws -> [CloudItem] {
+    /// Lists a folder's subfolders, for the folder picker. Hidden folders (names starting
+    /// with a dot) are left out, except Moon+ Reader's `.Moon+` when `showingMoonFolder`.
+    public func subfolders(of path: String, showingMoonFolder: Bool = false) async throws -> [CloudItem] {
         try await cloud.listFolder(at: path)
-            .filter { $0.isFolder && !$0.name.hasPrefix(".") }
+            .filter { $0.isFolder && (!$0.name.hasPrefix(".") || (showingMoonFolder && Self.isMoonFolder($0.name))) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Moon+ Reader's sync folder name, in any letter case.
+    static func isMoonFolder(_ name: String) -> Bool {
+        name.caseInsensitiveCompare(".Moon+") == .orderedSame
     }
 
     /// The library folder a server book was found in. `nil` for local books.

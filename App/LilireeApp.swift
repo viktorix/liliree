@@ -411,6 +411,15 @@ struct SettingsView: View {
                         } label: {
                             LabeledContent("Library Folders", value: library.folders.count, format: .number)
                         }
+                        #if DEBUG
+                        // Runs on the mock importer until MoonImport is wired into the App (phase 2,
+                        // "Moon+ progress import" wiring task). Import writes to a throwaway mock sync
+                        // service, never the account's; the preview only reads the real positions.
+                        // Release builds don't show the row yet.
+                        NavigationLink("Import from Moon+ Reader") {
+                            MoonImportView(importer: MockProgressImporter(sync: MockProgressSyncService()), library: library, sync: sync.service)
+                        }
+                        #endif
                     }
                     if let configuration = sync.configuration {
                         SyncSettingsSection(configuration: configuration, library: library, sync: sync, typography: typography)
