@@ -50,6 +50,10 @@ public final class SyncController {
     /// Counts launch pulls finished by an account's engine, and retries of one that completed.
     /// Watch it to apply synced state (library folders, typography, pending re-links) after each one.
     public private(set) var accountPulls = 0
+    /// Local sync files the account's engine couldn't save or read in its last launch pull (or
+    /// retry), relative to its local store. Empty while signed out or with a stand-in engine.
+    /// For Settings: see `LocalSyncIssues` for plain words.
+    public private(set) var localIssuePaths: [String] = []
 
     /// Lines for Settings, most important first.
     public var statusLines: [String] {
@@ -195,6 +199,7 @@ public final class SyncController {
         let leaving = accountEngine
         accountEngine = nil
         configuration = nil
+        localIssuePaths = []
         skippedFolders = []
         conflictingFolders = []
 
@@ -286,9 +291,11 @@ public final class SyncController {
         }
         // Offline pulls return normally; the cached state is still the best answer to apply.
         // Whether it's current is the engine's to say (`isCacheCurrent`).
-        if let accountEngine, accountEngine.engine as AnyObject === engine as AnyObject {
-            accountPulls += 1
-        }
+        guard isAccountEngine(engine) else { return }
+        let status = await engine.lastLaunchPull()
+        guard isAccountEngine(engine) else { return }
+        localIssuePaths = status.localIssuePaths
+        accountPulls += 1
     }
 
     // MARK: Retrying the launch pull
@@ -306,6 +313,13 @@ public final class SyncController {
     /// The network came back: retries a launch pull that didn't complete.
     public func networkBecameAvailable() {
         retryLaunchPullAutomatically()
+    }
+
+    /// "Try Again" for local sync issues: runs the launch pull again even after a completed one,
+    /// since the engine retries the local files that failed first. Waits for it. Not limited
+    /// like automatic retries.
+    public func retryLocalIssues() async {
+        _ = await startRetry(evenIfCompleted: true, allowed: { true })?.value
     }
 
     /// At most one automatic retry every `automaticRetryInterval`, counted from when it starts.
@@ -329,26 +343,35 @@ public final class SyncController {
     }
 
     /// Starts a retry, or joins the one in flight. Only the account's engine retries, and only
-    /// when its last launch pull isn't `.completed`: never signed out, and never for the
-    /// signed-out engine standing in for an account. `allowed` is asked once that's decided.
+    /// when its last launch pull isn't `.completed` (unless `evenIfCompleted`): never signed
+    /// out, and never for the signed-out engine standing in for an account. `allowed` is asked
+    /// once that's decided.
     ///
     /// A retry that completes on the engine that's still the account's counts as a launch pull
     /// (`accountPulls`), so the same steps run after it. Anything else applies nothing: the sync
     /// folder or account changed meanwhile (the new engine has its own pull), or it didn't complete.
     /// Errors go to the status line like the launch pull's, never to an alert.
-    private func startRetry(allowed: @escaping @MainActor () -> Bool) -> Task<Bool, Never>? {
+    private func startRetry(
+        evenIfCompleted: Bool = false,
+        allowed: @escaping @MainActor () -> Bool
+    ) -> Task<Bool, Never>? {
         if let launchPullRetry { return launchPullRetry }
         guard let engine = accountEngine?.engine, current as AnyObject === engine as AnyObject else { return nil }
         let task = Task { @MainActor [self] in
             defer { launchPullRetry = nil }
-            guard await engine.lastLaunchPull().outcome != .completed, isAccountEngine(engine), allowed() else { return false }
+            let needed = evenIfCompleted ? true : await engine.lastLaunchPull().outcome != .completed
+            guard needed, isAccountEngine(engine), allowed() else { return false }
             do {
                 try await engine.retryLaunchPull()
             } catch {
                 record(error)
             }
-            guard isAccountEngine(engine), await engine.lastLaunchPull().outcome == .completed,
-                  isAccountEngine(engine) else { return false }
+            guard isAccountEngine(engine) else { return false }
+            let status = await engine.lastLaunchPull()
+            guard isAccountEngine(engine) else { return false }
+            // Local issues come with every outcome; the rest only with a completed one.
+            localIssuePaths = status.localIssuePaths
+            guard status.outcome == .completed else { return false }
             accountPulls += 1
             return true
         }
@@ -501,6 +524,7 @@ public final class SyncController {
             try directory.save(candidate, for: old.account)
             accountEngine = created
             configuration = candidate
+            localIssuePaths = []
             current = created.engine
             await service.use(created.engine)
             launchPull = Task { await self.pullOnLaunch(created.engine) }
