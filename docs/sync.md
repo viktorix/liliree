@@ -201,6 +201,28 @@ list, typography and pending re-link checks. If the sync folder or account chang
 while it ran, its result applies nothing, because the new engine has its own pull.
 A retry that doesn't complete settles nothing and publishes nothing.
 
+#### Local sync issues in Settings
+
+When the account engine's last launch pull or retry lists `localIssuePaths`, Settings →
+Sync shows one row: "Some sync data couldn't be saved on this iPhone." Nothing appears
+in the library or the reader, and there are no badges or alerts.
+
+The row opens a list of what's affected, in plain words. It never shows a path or a key:
+
+- A book's progress, marker, metadata, stats, identity or link file shows that book's
+  title, when a book in this device's library has that key.
+- Other book files show "Book data", once.
+- `shared.json` and anything else shows "Sync settings".
+
+**Try Again** runs `retryLaunchPull()` on the account's engine, even after a completed
+pull, because the engine retries the failed local files first. It joins an automatic
+retry already running. A completed Try Again runs the after-pull steps, like any
+completed retry. The list updates with the result's `localIssuePaths`, whatever the
+outcome. Nothing offers to delete or reset files. Quarantined files stay where they are.
+
+The row is hidden while signed out and with a stand-in engine. It's cleared when the
+account or sync folder changes, until the new engine's pull reports its own issues.
+
 Reading stats normally stay on demand: `sessions(for:)` lists the book's stats
 folder and reads each device file. Quarantined stats and identities can add recovery
 reads during launch. See [request counts](#13-request-counts).
@@ -617,6 +639,9 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | One retry in flight; automatic retries at most every 30 seconds; the Sync Typography retry isn't limited and doesn't count | `LibraryUITests.LaunchPullRetryTests.oneRetryInFlightAndLaterRequestsJoinIt`; `LibraryUITests.LaunchPullRetryTests.automaticRetriesAreAtMostOneEvery30Seconds`; `LibraryUITests.LaunchPullRetryTests.turningOnTypographyRetriesEvenRightAfterAnAutomaticRetry` |
 | Only a reconnection (satisfied after not satisfied) retries | `LibraryUITests.LaunchPullRetryTests.onlyAPathThatBecomesSatisfiedIsAReconnection` |
 | A retry whose engine was replaced meanwhile applies nothing | `LibraryUITests.LaunchPullRetryTests.aSyncFolderChangeDuringARetryAppliesNothingFromTheOldEngine` |
+| Settings shows local sync issues from the account engine's last pull, and hides them when they clear, signed out, with a stand-in engine, or after a sync folder change | `LibraryUITests.LocalSyncIssuesTests.theRowShowsWithIssuesAndHidesWhenTheyClear`; `LibraryUITests.LocalSyncIssuesTests.noIssuesNoRow`; `LibraryUITests.LocalSyncIssuesTests.signingOutHidesTheRow`; `LibraryUITests.LocalSyncIssuesTests.aStandInEngineShowsNoRow`; `LibraryUITests.LocalSyncIssuesTests.aNewSyncFolderStartsWithoutTheOldFoldersIssues` |
+| Local issues show book titles by key, otherwise "Book data" or "Sync settings", never paths or keys | `LibraryUITests.LocalSyncIssuesTests.booksInTheLibraryShowByTitle`; `LibraryUITests.LocalSyncIssuesTests.otherPathsFallBackToGenericWords`; `LibraryUITests.LocalSyncIssuesTests.noPathOrKeyEverShows`; `LibraryUITests.LocalSyncIssuesTests.theSummaryIsPlain` |
+| Try Again retries the account's engine even after a completed pull; a result that isn't completed only updates the list | `LibraryUITests.LocalSyncIssuesTests.tryAgainRetriesEvenAfterACompletedPull`; `LibraryUITests.LocalSyncIssuesTests.tryAgainThatStaysOfflineUpdatesTheIssuesButSettlesNothing`; `LibraryUITests.LocalSyncIssuesTests.tryAgainSignedOutDoesNothing` |
 | The pending list is per account and sync folder; an earlier single list moves into the one in use | `LibraryUITests.RelinkTests.pendingListIsPerAccountAndFolder`; `LibraryUITests.RelinkTests.anEarlierSingleListMovesToTheFolderInUse` |
 | A failed relink keeps the question, with a message | `LibraryUITests.RelinkTests.failedRelinkReenablesTheSheetWithAMessage` |
 | The App registers identities for every book with a key, and checks each new key from a download or import | `LibraryUITests.RelinkTests.registersEveryBookWithAKey`; `LibraryUITests.RelinkTests.aDownloadReportsItsNewKeyOnce`; `LibraryUITests.RelinkTests.anImportedBookReportsItsKey` |

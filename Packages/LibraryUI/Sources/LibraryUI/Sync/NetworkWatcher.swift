@@ -8,13 +8,18 @@ import Network
 public final class NetworkWatcher {
     private let monitor = NWPathMonitor()
     private var changes = PathChanges()
+    private(set) var isStarted = false
     private let onReconnect: @MainActor () -> Void
 
     public init(onReconnect: @escaping @MainActor () -> Void) {
         self.onReconnect = onReconnect
     }
 
+    /// Starts watching. Later calls do nothing: a second window or a view that appears again
+    /// calls it too, and a monitor can only be started once.
     public func start() {
+        guard !isStarted else { return }
+        isStarted = true
         monitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
             MainActor.assumeIsolated { self?.update(satisfied: satisfied) }

@@ -93,6 +93,7 @@ struct LilireeApp: App {
     private static func makeSync(backend: Backend) -> SyncController {
         var directory = SyncDirectory.default
         #if DEBUG
+        let mockLocalIssues = backend.mockCloud != nil && UserDefaults.standard.bool(forKey: "LilireeMockLocalIssues")
         if backend.mockCloud != nil {
             // Mock runs keep their sync stores apart from a real account's.
             directory = SyncDirectory(root: URL.temporaryDirectory.appending(path: "LilireeMockSync", directoryHint: .isDirectory))
@@ -105,11 +106,30 @@ struct LilireeApp: App {
             deviceName: UIDevice.current.name,
             directory: directory,
             makeEngine: { storage, configuration, device, localDirectory in
-                try SyncEngine(storage: storage, configuration: configuration, device: device, localDirectory: localDirectory)
+                #if DEBUG
+                if mockLocalIssues { return Self.mockEngineWithLocalIssues() }
+                #endif
+                return try SyncEngine(storage: storage, configuration: configuration, device: device, localDirectory: localDirectory)
             },
             storage: { account, configuration in try backend.syncStorage(for: account, configuration: configuration) }
         )
     }
+
+    #if DEBUG
+    /// `-LilireeMockLocalIssues YES`: a Core mock whose launch pull completed with local issues
+    /// for the sample EPUB, a book not in the library, and `shared.json`. Try Again clears them.
+    nonisolated private static func mockEngineWithLocalIssues() -> any ProgressSyncService {
+        let sample = SampleBooks.downloaded.first { $0.format == .epub }?.key?.rawValue ?? "sample"
+        let engine = MockProgressSyncService(
+            launchPullStatus: LaunchPullStatus(outcome: .completed, finishedAt: .now, localIssuePaths: [
+                "progress/\(sample).json", "markers/\(sample).json", "stats/\(String(repeating: "f", count: 64)).json", "shared.json",
+            ]),
+            remoteFileStates: [.library: .absent, .settings: .absent]
+        )
+        Task { await engine.setRetryLaunchPullStatus(LaunchPullStatus(outcome: .completed, finishedAt: .now)) }
+        return engine
+    }
+    #endif
 
     private static func makeLibrary(cloud: any CloudFileService) -> LibraryStore {
         LibraryStore(cloud: cloud) { url, _ in
@@ -298,6 +318,9 @@ struct RootView: View {
     ///   runs SyncEngine over the mock storage. `-LilireeMockRelink YES` adds two earlier copies of the
     ///   sample EPUB and one of the sample PDF (file name only), with reading positions, so a first
     ///   download of either asks "Continue from 42% (Earlier edition.epub)?".
+    /// - With `-LilireeUseMocks YES`: `-LilireeMockLocalIssues YES` runs every engine as a Core mock
+    ///   whose last launch pull has local issues (Settings → Sync shows them). Add
+    ///   `-LilireeImportSample epub` so the sample book is in the library with its key.
     /// - With `-LilireeUseMocks YES`: `-LilireeMockBooks 1500` adds that many books with covers to the mock server's
     ///   `/Books`, and `-LilireeMockLatency 0.3` delays every mock call (seconds), to check
     ///   that the grid stays smooth while covers load.

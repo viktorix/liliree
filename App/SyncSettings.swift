@@ -3,7 +3,8 @@ import LibraryUI
 import ReaderUI
 import SwiftUI
 
-/// Settings → Sync: typography sync and the sync folder. Signed in only.
+/// Settings → Sync: typography sync, the sync folder, and local sync issues when there are
+/// any. Signed in only.
 struct SyncSettingsSection: View {
     let configuration: SyncConfiguration
     let library: LibraryStore
@@ -19,6 +20,14 @@ struct SyncSettingsSection: View {
         Section {
             typographyToggle
             folderButton
+            if !sync.localIssuePaths.isEmpty {
+                // Quiet, like Apple Books: one row here, no badges or alerts anywhere else.
+                NavigationLink {
+                    LocalSyncIssuesScreen(library: library, sync: sync)
+                } label: {
+                    Text(LocalSyncIssues.summary)
+                }
+            }
         } header: {
             Text("Sync")
         } footer: {
@@ -85,6 +94,26 @@ struct SyncSettingsSection: View {
                 try await sync.changeSyncFolder(to: folder, libraryFolders: library.folders)
             } catch {
                 folderMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
+    }
+}
+
+/// The affected books and files for the account's current local sync issues, and Try Again.
+private struct LocalSyncIssuesScreen: View {
+    let library: LibraryStore
+    let sync: SyncController
+    @State private var retrying = false
+
+    var body: some View {
+        LocalSyncIssuesView(
+            items: LocalSyncIssues.items(for: sync.localIssuePaths, books: library.books),
+            isRetrying: retrying
+        ) {
+            retrying = true
+            Task {
+                await sync.retryLocalIssues()
+                retrying = false
             }
         }
     }
