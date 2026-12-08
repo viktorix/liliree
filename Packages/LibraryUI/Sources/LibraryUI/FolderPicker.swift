@@ -11,6 +11,9 @@ public struct FolderPicker: View {
         case library
         /// Chooses the folder sync uses. The storage root can't be chosen.
         case sync(current: String, choose: @MainActor (String) -> Void)
+        /// Chooses the folder another reader app syncs to. Moon+ Reader's hidden `.Moon+`
+        /// folder is listed; the importer decides whether the chosen folder is valid.
+        case sourceFolder(choose: @MainActor (String) -> Void)
     }
 
     private let store: LibraryStore
@@ -62,6 +65,7 @@ private struct FolderList: View {
                         switch purpose {
                         case .library: Task { await store.addFolder(folder) }
                         case let .sync(_, choose): choose(folder)
+                        case let .sourceFolder(choose): choose(folder)
                         }
                     }
                     .disabled(!canChoose)
@@ -152,6 +156,8 @@ private struct FolderList: View {
             } else {
                 Text("Liliree keeps your reading positions and settings in this folder.", bundle: .module)
             }
+        case .sourceFolder:
+            Text("Choose the folder Moon+ Reader syncs to. It's usually named .Moon+.", bundle: .module)
         }
     }
 
@@ -163,6 +169,8 @@ private struct FolderList: View {
         case let .sync(current, _):
             return folder != "/" && folder != current
                 && SyncController.syncFolderProblem(folder, libraryFolders: store.folders) == nil
+        case .sourceFolder:
+            return true
         }
     }
 
@@ -172,7 +180,7 @@ private struct FolderList: View {
         case .library:
             guard let syncFolder = store.syncFolder(), FolderOverlap.isInside(path, syncFolder) else { return nil }
             return FolderOverlapError.libraryFolderOverlapsSyncFolder(path).errorDescription
-        case .sync:
+        case .sync, .sourceFolder:
             // A sync folder may be inside a library folder, so some folder in here can always be chosen.
             return nil
         }
@@ -180,7 +188,8 @@ private struct FolderList: View {
 
     private func load() async {
         do {
-            state = .loaded(try await store.subfolders(of: folder))
+            let showingMoonFolder = if case .sourceFolder = purpose { true } else { false }
+            state = .loaded(try await store.subfolders(of: folder, showingMoonFolder: showingMoonFolder))
         } catch {
             state = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
         }
