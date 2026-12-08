@@ -97,22 +97,24 @@ public struct MoonProgressImporter: ProgressImporter {
 
         var entries: [String: Entry] = [:]
         var skipped = 0
+        var skippedCacheNames = Set<String>()
         if let cache = children.first(where: { $0.name == "Cache" }) {
             let files = try await listIfPresent(cache.path)
                 .filter { !$0.isFolder && $0.name.lowercased().hasSuffix(".po") }
             let cached = try await readCache(files)
             for (file, position) in zip(files, cached) {
                 let fileName = String(file.name.dropLast(3))
+                let key = MoonBackup.normalized(fileName)
                 guard !fileName.isEmpty, let position else {
                     skipped += 1
+                    skippedCacheNames.insert(key)
                     continue
                 }
-                let key = MoonBackup.normalized(fileName)
-                if let previous = entries[key], !Self.isNewer(file.modifiedAt, than: previous.updatedAt) {
+                if let previous = entries[key] {
                     skipped += 1
-                    continue
+                    skippedCacheNames.insert(key)
+                    guard Self.isNewer(file.modifiedAt, than: previous.updatedAt) else { continue }
                 }
-                if entries[key] != nil { skipped += 1 }
                 entries[key] = Entry(fileName: fileName, position: position, updatedAt: file.modifiedAt)
             }
         }
@@ -124,6 +126,7 @@ public struct MoonProgressImporter: ProgressImporter {
                 MoonBackup.normalized(($0.key as NSString).lastPathComponent)
             }
             for (name, records) in byName {
+                guard !skippedCacheNames.contains(name) else { continue }
                 guard let first = records.first, !name.isEmpty,
                       let position = MoonReadingPosition(first.position),
                       records.dropFirst().allSatisfy({ MoonReadingPosition($0.position) == position }) else {
@@ -164,16 +167,16 @@ public struct MoonProgressImporter: ProgressImporter {
 
     private func readCache(_ files: [CloudItem]) async throws -> [MoonReadingPosition?] {
         var positions = Array<MoonReadingPosition?>(repeating: nil, count: files.count)
-        await withTaskGroup(of: (Int, MoonReadingPosition?).self) { group in
+        try await withThrowingTaskGroup(of: (Int, MoonReadingPosition?).self) { group in
             var next = files.indices.makeIterator()
             for _ in 0..<Self.concurrentCacheReads {
                 guard let index = next.next() else { break }
-                group.addTask { (index, await readCacheFile(files[index])) }
+                group.addTask { (index, try await readCacheFile(files[index])) }
             }
-            for await (index, position) in group {
+            for try await (index, position) in group {
                 positions[index] = position
                 if let nextIndex = next.next() {
-                    _ = group.addTaskUnlessCancelled { (nextIndex, await readCacheFile(files[nextIndex])) }
+                    _ = group.addTaskUnlessCancelled { (nextIndex, try await readCacheFile(files[nextIndex])) }
                 }
             }
         }
@@ -181,9 +184,19 @@ public struct MoonProgressImporter: ProgressImporter {
         return positions
     }
 
-    private func readCacheFile(_ file: CloudItem) async -> MoonReadingPosition? {
-        guard file.size.map({ $0 <= Self.cacheSizeLimit }) ?? true,
-              let data = try? await cloud.readFile(at: file.path), data.count <= Self.cacheSizeLimit,
+    private func readCacheFile(_ file: CloudItem) async throws -> MoonReadingPosition? {
+        guard file.size.map({ $0 <= Self.cacheSizeLimit }) ?? true else { return nil }
+        let data: Data
+        do {
+            data = try await cloud.readFile(at: file.path)
+        } catch CloudError.offline {
+            throw CloudError.offline
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            return nil
+        }
+        guard data.count <= Self.cacheSizeLimit,
               let contents = String(data: data, encoding: .utf8),
               let delimiter = contents.firstIndex(of: "*") else { return nil }
         return MoonReadingPosition(.preference(String(contents[contents.index(after: delimiter)...])))

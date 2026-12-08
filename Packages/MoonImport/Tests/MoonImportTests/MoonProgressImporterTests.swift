@@ -66,7 +66,8 @@ struct MoonProgressImporterTests {
         await cloud.mock.addFile(root + "/Cache/Encoding.epub.po", data: Data([0xff]))
         await cache("Unreadable.pdf", "3*4:17%", in: cloud)
         await cache("LargerThanListing.pdf", "3*4:17%", in: cloud)
-        await cloud.setReadExceptions(unreadable: "Unreadable.pdf.po", oversized: "LargerThanListing.pdf.po")
+        await cloud.setReadFailure(CloudError.notFound(path: root + "/Cache/Unreadable.pdf.po"), for: "Unreadable.pdf.po")
+        await cloud.setOversizedRead("LargerThanListing.pdf.po")
         await cloud.mock.setLatency(.milliseconds(15))
         let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
         let books = [
@@ -82,6 +83,61 @@ struct MoonProgressImporterTests {
         #expect(preview.matches.last?.imported.updatedAt == earlier)
         #expect(await cloud.peakReads == 4)
         #expect(await cloud.mutations == 0)
+    }
+
+    enum CacheFailure: CaseIterable {
+        case malformed, oversizedListing, oversizedRead, unreadable
+    }
+
+    @Test(arguments: CacheFailure.allCases)
+    func skippedCacheDoesNotFallBackToBackup(_ failure: CacheFailure) async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: later)
+        let name = "BACKUP.PDF"
+        let valid = "1*2:25%"
+        switch failure {
+        case .malformed:
+            await cache(name, "1*broken", in: cloud)
+        case .oversizedListing:
+            await cache(name, valid + String(repeating: " ", count: 4 * 1024), in: cloud)
+        case .oversizedRead:
+            await cache(name, valid, in: cloud)
+            await cloud.setOversizedRead(name + ".po")
+        case .unreadable:
+            await cache(name, valid, in: cloud)
+            await cloud.setReadFailure(CloudError.server(statusCode: 500), for: name + ".po")
+        }
+
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        let preview = try await importer.preview(folder: root, library: [book("Backup.pdf", .pdf)], localProgress: [:])
+        #expect(preview.matches.isEmpty)
+        #expect(preview.unmatched.map(\.fileName) == ["backup-newer.pdf", "cache-newer.pdf", "equal-paths.pdf", "identical.pdf"])
+        let sources = try await importer.readPositions(in: root)
+        // The backup fixture contributes three skipped records and the cache contributes one.
+        #expect(sources.skipped == 4)
+    }
+
+    @Test func cacheReadGoingOfflineFailsPreview() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: later)
+        await cache("Backup.pdf", "1*2:25%", in: cloud)
+        await cache("Other.pdf", "1*3:30%", in: cloud)
+        await cloud.setReadFailure(CloudError.offline, for: "Backup.pdf.po")
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        await #expect(throws: CloudError.offline) {
+            try await importer.preview(folder: root, library: [], localProgress: [:])
+        }
+        #expect(await cloud.downloads.isEmpty)
+    }
+
+    @Test func cancelledCacheReadFailsPreview() async throws {
+        let cloud = RecordingCloud()
+        await cache("Backup.pdf", "1*2:25%", in: cloud)
+        await cloud.setReadFailure(CancellationError(), for: "Backup.pdf.po")
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        await #expect(throws: CancellationError.self) {
+            try await importer.preview(folder: root, library: [], localProgress: [:])
+        }
     }
 
     @Test func choosesNewestBackupAndUsesCacheWhenPositionsAgree() async throws {
@@ -250,15 +306,14 @@ private actor RecordingCloud: CloudFileService {
     private(set) var peakReads = 0
     private var activeReads = 0
     private var oversizedBackup = false
-    private var unreadable: String?
+    private var readFailures: [String: any Error] = [:]
     private var oversizedRead: String?
 
     func setOversizedBackup(_ value: Bool) { oversizedBackup = value }
 
-    func setReadExceptions(unreadable: String, oversized: String) {
-        self.unreadable = unreadable
-        oversizedRead = oversized
-    }
+    func setReadFailure(_ error: any Error, for name: String) { readFailures[name] = error }
+
+    func setOversizedRead(_ name: String) { oversizedRead = name }
 
     func listFolder(at path: String) async throws -> [CloudItem] {
         let items = try await mock.listFolder(at: path)
@@ -281,7 +336,7 @@ private actor RecordingCloud: CloudFileService {
         defer { activeReads -= 1 }
         let data = try await mock.readFile(at: path)
         let name = (path as NSString).lastPathComponent
-        if name == unreadable { throw CloudError.notFound(path: path) }
+        if let error = readFailures[name] { throw error }
         if name == oversizedRead { return data + Data(repeating: 0x20, count: 4 * 1024) }
         return data
     }
