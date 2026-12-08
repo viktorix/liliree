@@ -414,7 +414,8 @@ Signed out, the same rules run against the signed-out engine. It never pulls, so
 
 ## 8. Moon+ Reader import
 
-MoonImport is still a placeholder: it cannot read Moon+ files yet. Core defines the preview and confirmation contract; SyncEngine already applies selected entries.
+MoonImport previews reading positions from the Moon+ WebDAV cache and newest backup. The importer reads those sources and hands selected entries to SyncEngine for apply.
+Cache positions carry the file modification time. Backup positions have no import date because the backup time can be later than the reading session. Replacing an existing position with a backup entry requires explicit confirmation.
 
 - The import contract calls for a preview: matched books, unmatched books, and books where your Liliree position is newer.
 - Where your Liliree position is newer, the import is skipped unless you confirm that entry.

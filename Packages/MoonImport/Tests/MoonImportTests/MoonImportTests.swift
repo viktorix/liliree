@@ -52,9 +52,12 @@ struct MoonImportTests {
             .init(key: "/android/books/paper telescope.pdf", position: .preference("17:8.5%")),
             .init(key: "/android/books/paper telescope.pdfpdf", position: .preference("mode=1&offset=42")),
         ])
-        for saved in backup.savedPositions {
-            #expect(MoonImport.convertPosition(saved.position) == nil)
-        }
+        #expect(MoonImport.convertPosition(backup.savedPositions[0].position) == nil)
+        #expect(MoonImport.convertPosition(backup.savedPositions[1].position) == BookLocator(
+            href: "publication.pdf", type: "application/pdf",
+            locations: .init(totalProgression: 0.085, position: 18)
+        ))
+        #expect(MoonImport.convertPosition(backup.savedPositions[2].position) == nil)
     }
 
     @Test func matchingRequiresUniqueFullFileNameOnBothSides() throws {

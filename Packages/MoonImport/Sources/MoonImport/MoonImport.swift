@@ -55,7 +55,7 @@ public struct MoonBackup: Sendable {
         }
     }
 
-    private static func normalized(_ fileName: String) -> String {
+    static func normalized(_ fileName: String) -> String {
         fileName.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             .precomposedStringWithCanonicalMapping
     }
@@ -77,15 +77,20 @@ public enum MoonBackupError: Error, Equatable {
 }
 
 public enum MoonImport {
+    static let backupSizeLimit = 64 * 1024 * 1024
+
     /// Reads a numbered-tag Moon+ backup such as an `.mrpro` export.
     /// The archive and its entries are never extracted to disk.
     public static func openBackup(at url: URL) throws -> MoonBackup {
+        try openBackup(at: url, positionsOnly: false)
+    }
+
+    static func openBackup(at url: URL, positionsOnly: Bool) throws -> MoonBackup {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        let archiveLimit = 64 * 1024 * 1024
-        let data = try file.read(upToCount: archiveLimit + 1) ?? Data()
-        guard data.count <= archiveLimit else { throw MoonBackupError.archiveTooLarge }
-        let archive = try BackupZIP(data)
+        let size = try file.seekToEnd()
+        guard size <= backupSizeLimit else { throw MoonBackupError.archiveTooLarge }
+        let archive = try BackupZIP(file, size: size)
         let manifests = archive.names.filter { name in
             let components = name.split(separator: "/", omittingEmptySubsequences: false)
             return components.count == 2 && components[0].hasSuffix(".moonreaderp") && components[1] == "_names.list"
@@ -107,17 +112,26 @@ public enum MoonImport {
             return payload
         }
 
-        guard let catalog = try member("/databases/mrbooks.db", limit: archiveLimit) else {
-            throw MoonBackupError.missingCatalog
+        let books: [MoonBackup.Book]
+        if positionsOnly {
+            books = []
+        } else {
+            guard let catalog = try member("/databases/mrbooks.db", limit: backupSizeLimit) else {
+                throw MoonBackupError.missingCatalog
+            }
+            books = try BackupCatalog.read(catalog)
         }
-        let books = try BackupCatalog.read(catalog)
         let positions = try member("/shared_prefs/positions10.xml", limit: 16 * 1024 * 1024)
             .map { try BackupPositions.read($0) } ?? []
         return MoonBackup(books: books, savedPositions: positions)
     }
 
-    public static func convertPosition(_ position: MoonPosition) -> BookLocator? {
-        // TODO(positions.md): map the raw Moon+ coordinates to a locator for the matched book.
-        nil
+    /// Enable once both private sample EPUBs confirm chapter and text-offset mapping.
+    static let useEPUBChapterOffsets = false
+
+    public static func convertPosition(_ position: MoonPosition, for book: Book? = nil) -> BookLocator? {
+        guard let parsed = MoonReadingPosition(position),
+              book == nil || parsed.format == book?.format else { return nil }
+        return parsed.locator(localFileURL: book?.localFileURL, useEPUBChapterOffsets: useEPUBChapterOffsets)
     }
 }
