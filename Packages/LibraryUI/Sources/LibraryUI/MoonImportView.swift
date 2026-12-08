@@ -4,24 +4,42 @@ import SwiftUI
 
 /// Settings → Library → "Import from Moon+ Reader". One screen: the Moon+ folder, a preview of
 /// matched books in sections, Import, then the results.
+///
+/// Each visit starts over with a new model. SwiftUI keeps a pushed view's state when the same
+/// link is opened again, which would show the last visit's preview or results.
 public struct MoonImportView: View {
+    private let importer: any ProgressImporter
+    private let library: LibraryStore
+    private let sync: any ProgressSyncService
+    @State private var visit = UUID()
+
+    public init(importer: any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
+        self.importer = importer
+        self.library = library
+        self.sync = sync
+    }
+
+    public var body: some View {
+        MoonImportScreen(model: MoonImportModel(importer: importer, library: library, sync: sync), store: library)
+            .id(visit)
+            .onDisappear { visit = UUID() }
+    }
+}
+
+private struct MoonImportScreen: View {
     @State private var model: MoonImportModel
     private let store: LibraryStore
     @State private var choosingFolder = false
     @State private var confirmingOverwrite = false
     @Environment(\.dismiss) private var dismiss
 
-    public init(importer: any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
-        _model = State(initialValue: MoonImportModel(importer: importer, library: library, sync: sync))
-        store = library
-    }
-
+    /// Only the first model for a visit is kept; later ones are dropped unused.
     init(model: MoonImportModel, store: LibraryStore) {
         _model = State(initialValue: model)
         self.store = store
     }
 
-    public var body: some View {
+    var body: some View {
         List {
             if let results = model.results {
                 ResultsSections(results: results)
@@ -231,7 +249,7 @@ private struct ResultsSections: View {
             }
         } footer: {
             if results.skipped > 0 {
-                Text("Skipped books have a newer position in Liliree.", bundle: .module)
+                Text("Skipped books already have a position in Liliree.", bundle: .module)
             }
         }
         if !results.failures.isEmpty {
@@ -288,7 +306,7 @@ private enum MoonImportPreviewData {
 
     static func view(_ importer: any ProgressImporter, sync: any ProgressSyncService) -> some View {
         let model = MoonImportModel(importer: importer, books: { [epub, pdf, earlierEdition] }, sync: sync)
-        return NavigationStack { MoonImportView(model: model, store: .preview) }
+        return NavigationStack { MoonImportScreen(model: model, store: .preview) }
     }
 }
 
@@ -338,7 +356,7 @@ private struct FailingFirstImporter: ProgressImporter {
         )
     }()
     NavigationStack {
-        MoonImportView(model: model, store: .preview)
+        MoonImportScreen(model: model, store: .preview)
     }
     .task {
         model.start()

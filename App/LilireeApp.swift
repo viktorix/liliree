@@ -413,9 +413,11 @@ struct SettingsView: View {
                         }
                         #if DEBUG
                         // Runs on the mock importer until MoonImport is wired into the App (phase 2,
-                        // "Moon+ progress import" wiring task). Release builds don't show the row yet.
+                        // "Moon+ progress import" wiring task). Import writes to a throwaway mock sync
+                        // service, never the account's; the preview only reads the real positions.
+                        // Release builds don't show the row yet.
                         NavigationLink("Import from Moon+ Reader") {
-                            MoonImportView(importer: MockProgressImporter(sync: sync.service), library: library, sync: sync.service)
+                            MoonImportView(importer: MockProgressImporter(sync: MockProgressSyncService()), library: library, sync: sync.service)
                         }
                         #endif
                     }
