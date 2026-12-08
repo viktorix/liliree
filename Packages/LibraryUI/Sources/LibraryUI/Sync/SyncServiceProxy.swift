@@ -60,6 +60,11 @@ public actor SyncServiceProxy: ProgressSyncService {
     public func progress(for bookKey: BookKey) async throws -> ReadingProgress? { try await service.progress(for: bookKey) }
     public func save(_ progress: ReadingProgress) async throws { log(progress.bookKey); try await service.save(progress) }
     public func pullOnLaunch() async throws { try await service.pullOnLaunch() }
+    /// Retries on the current engine; does nothing while none runs or it's being replaced. Doesn't wait.
+    public func retryLaunchPull() async throws {
+        guard let current else { return }
+        try await current.retryLaunchPull()
+    }
     /// What the current engine knows; `.notRun` while none runs or it's being replaced. Doesn't wait.
     public func lastLaunchPull() async -> LaunchPullStatus {
         guard let current else { return LaunchPullStatus(outcome: .notRun) }
@@ -89,8 +94,8 @@ public actor SyncServiceProxy: ProgressSyncService {
 }
 
 /// Stands in when no engine could be created (the device ID couldn't be read).
-/// Reads find nothing and saves fail, so nothing pretends to be saved. Its launch pull status
-/// and remote file states are Core's defaults: `.notRun` and `.unknown`.
+/// Reads find nothing and saves fail, so nothing pretends to be saved. Its launch pull status,
+/// remote file states and retry are Core's defaults: `.notRun`, `.unknown` and no work.
 struct UnavailableSyncService: ProgressSyncService {
     struct Unavailable: Error {}
 
