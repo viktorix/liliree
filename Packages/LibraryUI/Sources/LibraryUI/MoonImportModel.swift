@@ -55,6 +55,7 @@ public final class MoonImportModel {
     private let books: @MainActor () -> [Book]
     private let sync: any ProgressSyncService
     private var loadTask: Task<Void, Never>?
+    private var flushTask: Task<Void, Never>?
 
     public convenience init(importer: any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
         self.init(importer: importer, books: { library.books }, sync: sync)
@@ -103,6 +104,11 @@ public final class MoonImportModel {
     /// Waits for the current locate or preview, for tests.
     func waitForLoad() async {
         await loadTask?.value
+    }
+
+    /// Waits for the upload Import started, for tests.
+    func waitForFlush() async {
+        await flushTask?.value
     }
 
     private func load(folder path: String?) {
@@ -229,5 +235,11 @@ public final class MoonImportModel {
         }
         results = Results(imported: imported, skipped: skipped, failures: failures)
         isApplying = false
+        if imported > 0 {
+            // Uploads now rather than at the next background or book close. The results don't
+            // wait for it, and an error is fine: applied positions are queued durably and retried.
+            let sync = sync
+            flushTask = Task { try? await sync.flush() }
+        }
     }
 }

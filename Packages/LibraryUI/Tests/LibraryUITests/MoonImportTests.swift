@@ -185,6 +185,39 @@ import Testing
         #expect(try await sync.progress(for: read.key!)?.percent == 0.3)
     }
 
+    @Test func importUploadsOnceOnlyWhenSomethingWasApplied() async {
+        let inner = sync()
+        let recording = RecordingSync(inner)
+        let books = [fresh, read, older, remote]
+        let applied = MoonImportModel(
+            importer: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: inner),
+            books: { books }, sync: recording
+        )
+        applied.start()
+        await applied.waitForLoad()
+        #expect(await recording.flushes == 0)
+        await applied.apply()
+        await applied.waitForFlush()
+        #expect(applied.results?.imported == 2)
+        #expect(await recording.flushes == 1)
+
+        let skippedInner = sync()
+        let skippedRecording = RecordingSync(skippedInner)
+        let skipped = MoonImportModel(
+            importer: FlakyImporter(
+                base: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: skippedInner),
+                outcomes: { _ in .failed(message: "Couldn't save.") }
+            ),
+            books: { books }, sync: skippedRecording
+        )
+        skipped.start()
+        await skipped.waitForLoad()
+        await skipped.apply()
+        await skipped.waitForFlush()
+        #expect(skipped.results?.imported == 0)
+        #expect(await skippedRecording.flushes == 0)
+    }
+
     @Test func applyRunsOnce() async {
         let importer = FlakyImporter(base: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync()))
         let (model, _) = await loaded(importer: importer)
