@@ -219,8 +219,10 @@ public struct MoonProgressImporter: ProgressImporter {
             try await cloud.download(newest.path, to: temporaryFile)
             let backup = try MoonImport.openBackup(at: temporaryFile, positionsOnly: true)
             return (backup.savedPositions, newest.modifiedAt)
-        } catch is CancellationError {
-            throw CancellationError()
+        } catch CloudError.offline {
+            throw CloudError.offline
+        } catch let error as CancellationError {
+            throw error
         } catch {
             Self.logger.error("Couldn't read the newest Moon+ backup. Continuing with cache positions.")
             return nil

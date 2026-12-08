@@ -140,6 +140,44 @@ struct MoonProgressImporterTests {
         }
     }
 
+    @Test func backupListingGoingOfflineFailsPreview() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: later)
+        await cache("CacheBook.pdf", "1*1:11%", in: cloud)
+        await cloud.setListFailure(CloudError.offline, for: root + "/Backup")
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        await #expect(throws: CloudError.offline) {
+            try await importer.preview(folder: root, library: [], localProgress: [:])
+        }
+        #expect(await cloud.downloads.isEmpty)
+    }
+
+    @Test func backupDownloadGoingOfflineFailsPreview() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: later)
+        await cache("CacheBook.pdf", "1*1:11%", in: cloud)
+        let backupPath = root + "/Backup/latest.mrpro"
+        await cloud.setDownloadFailure(CloudError.offline, for: backupPath)
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        await #expect(throws: CloudError.offline) {
+            try await importer.preview(folder: root, library: [], localProgress: [:])
+        }
+        #expect(await cloud.downloads.map(\.path) == [backupPath])
+    }
+
+    @Test func cancelledBackupDownloadFailsPreview() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: later)
+        await cache("CacheBook.pdf", "1*1:11%", in: cloud)
+        let backupPath = root + "/Backup/latest.mrpro"
+        await cloud.setDownloadFailure(CancellationError(), for: backupPath)
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        await #expect(throws: CancellationError.self) {
+            try await importer.preview(folder: root, library: [], localProgress: [:])
+        }
+        #expect(await cloud.downloads.map(\.path) == [backupPath])
+    }
+
     @Test func choosesNewestBackupAndUsesCacheWhenPositionsAgree() async throws {
         let cloud = RecordingCloud()
         try await backup("a-latest.mrpro", to: cloud, at: earlier.addingTimeInterval(50))
@@ -307,15 +345,22 @@ private actor RecordingCloud: CloudFileService {
     private var activeReads = 0
     private var oversizedBackup = false
     private var readFailures: [String: any Error] = [:]
+    private var listFailures: [String: any Error] = [:]
+    private var downloadFailures: [String: any Error] = [:]
     private var oversizedRead: String?
 
     func setOversizedBackup(_ value: Bool) { oversizedBackup = value }
 
     func setReadFailure(_ error: any Error, for name: String) { readFailures[name] = error }
 
+    func setListFailure(_ error: any Error, for path: String) { listFailures[path] = error }
+
+    func setDownloadFailure(_ error: any Error, for path: String) { downloadFailures[path] = error }
+
     func setOversizedRead(_ name: String) { oversizedRead = name }
 
     func listFolder(at path: String) async throws -> [CloudItem] {
+        if let error = listFailures[path] { throw error }
         let items = try await mock.listFolder(at: path)
         guard oversizedBackup else { return items }
         return items.map { item in
@@ -327,6 +372,7 @@ private actor RecordingCloud: CloudFileService {
 
     func download(_ path: String, to destination: URL, progress: (@Sendable (Double) -> Void)?) async throws {
         downloads.append((path, destination))
+        if let error = downloadFailures[path] { throw error }
         try await mock.download(path, to: destination, progress: progress)
     }
 
