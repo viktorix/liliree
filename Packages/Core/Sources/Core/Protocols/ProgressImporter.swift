@@ -9,12 +9,18 @@ public struct ImportedProgress: Hashable, Sendable, Identifiable {
     /// A locator, when the source has enough detail. Otherwise apply stores an unresolved total-progression locator.
     public var locator: BookLocator?
     public var updatedAt: Date?
+    /// The book's path relative to the user's WebDAV root, when recorded by the source.
+    public var serverPath: String?
 
-    public init(fileName: String, percent: Double, locator: BookLocator? = nil, updatedAt: Date? = nil) {
+    public init(
+        fileName: String, percent: Double, locator: BookLocator? = nil, updatedAt: Date? = nil,
+        serverPath: String? = nil
+    ) {
         self.fileName = fileName
         self.percent = percent
         self.locator = locator
         self.updatedAt = updatedAt
+        self.serverPath = serverPath
     }
 
     public var id: String { fileName }
@@ -41,12 +47,23 @@ public struct ImportPreview: Sendable {
     /// Display name of the app that supplied the imported progress.
     public let sourceName: String
     public var matches: [Match]
+    /// Positions for book files on the user's storage that aren't in the library.
+    /// Importers leave out positions with no known file.
     public var unmatched: [ImportedProgress]
+    /// Number of source positions that couldn't be read after a retry.
+    public var unreadable: Int
+    /// When the source's main data was saved, such as the Moon+ backup's modification date.
+    public var sourceDate: Date?
 
-    public init(sourceName: String, matches: [Match], unmatched: [ImportedProgress]) {
+    public init(
+        sourceName: String, matches: [Match], unmatched: [ImportedProgress], unreadable: Int = 0,
+        sourceDate: Date? = nil
+    ) {
         self.sourceName = sourceName
         self.matches = matches
         self.unmatched = unmatched
+        self.unreadable = unreadable
+        self.sourceDate = sourceDate
     }
 }
 

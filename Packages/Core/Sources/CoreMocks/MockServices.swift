@@ -368,18 +368,25 @@ public actor MockProgressSyncService: ProgressSyncService {
 public struct MockProgressImporter: ProgressImporter {
     public var sourceFolder: String?
     public var entries: [ImportedProgress]
+    public var unreadable: Int
+    public var sourceDate: Date?
     private let sync: any ProgressSyncService
 
     public init(
         sourceFolder: String? = "/Apps/Books/.Moon+/Cache",
         entries: [ImportedProgress] = [
             ImportedProgress(fileName: "A Small Sample Book.epub", percent: 0.42, updatedAt: .now.addingTimeInterval(-86_400)),
-            ImportedProgress(fileName: "Some Book Not In The Library.epub", percent: 0.1),
+            ImportedProgress(fileName: "Some Book Not In The Library.epub", percent: 0.1,
+                             serverPath: "/More Books/Some Book Not In The Library.epub"),
         ],
+        unreadable: Int = 0,
+        sourceDate: Date? = nil,
         sync: any ProgressSyncService = MockProgressSyncService()
     ) {
         self.sourceFolder = sourceFolder
         self.entries = entries
+        self.unreadable = unreadable
+        self.sourceDate = sourceDate
         self.sync = sync
     }
 
@@ -397,7 +404,8 @@ public struct MockProgressImporter: ProgressImporter {
             let localIsNewer = local.map { local in entry.updatedAt.map { local.updatedAt > $0 } ?? true } ?? false
             matches.append(.init(book: book, imported: entry, localIsNewer: localIsNewer))
         }
-        return ImportPreview(sourceName: "Moon+ Reader", matches: matches, unmatched: unmatched)
+        return ImportPreview(sourceName: "Moon+ Reader", matches: matches, unmatched: unmatched,
+                             unreadable: unreadable, sourceDate: sourceDate)
     }
 
     public func apply(_ selections: [ImportSelection]) async -> [ImportApplyResult] {
