@@ -213,6 +213,31 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
         #expect(await publication.resolve(try BookLocator(last)) == last)
     }
 
+    // MARK: Imported positions (built by hand: ReaderUI doesn't depend on MoonImport)
+
+    @Test func importedPDFPageOpensOnThatPage() async throws {
+        let publication = try await PublicationLoader().open(fileAt: SampleBooks.pdfURL)
+        let imported = BookLocator(href: "publication.pdf", type: "application/pdf", locations: .init(totalProgression: 0.5, position: 2))
+        // The importer's href is the one Readium uses, so the page isn't left to the fallback.
+        let hrefs = publication.readingOrder.map { $0.url().string }
+        let converted = try #require(try Locator(imported))
+        #expect(
+            publication.readingOrder.contains { $0.url().isEquivalentTo(converted.href) },
+            "Reading order hrefs: \(hrefs)"
+        )
+        let resolved = try #require(await publication.resolve(imported))
+        #expect(resolved.href.isEquivalentTo(converted.href))
+        #expect(resolved.locations.position == 2)
+    }
+
+    @Test func importedEPUBPercentOpensNearIt() async throws {
+        let publication = try await PublicationLoader().open(fileAt: SampleBooks.epubURL)
+        let resolved = try #require(await publication.resolve(BookLocator(totalProgression: 0.42)))
+        #expect(publication.readingOrder.contains { $0.url().isEquivalentTo(resolved.href) })
+        let total = try #require(resolved.locations.totalProgression)
+        #expect(abs(total - 0.42) < 0.05, "Resolved at \(total)")
+    }
+
     // MARK: Unknown href
 
     @Test func unknownHrefFallsBackToTotalProgression() async throws {

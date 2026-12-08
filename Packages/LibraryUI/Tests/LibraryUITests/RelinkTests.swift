@@ -5,11 +5,12 @@ import SyncEngine
 import Testing
 @testable import LibraryUI
 
-/// Forwards to a Core mock, recording relinks and registrations, and failing on request.
+/// Forwards to a Core mock, recording relinks, registrations and flushes, and failing on request.
 actor RecordingSync: ProgressSyncService {
     let inner: MockProgressSyncService
     private(set) var relinks: [(new: BookKey, previous: BookKey)] = []
     private(set) var registered: [BookIdentity] = []
+    private(set) var flushes = 0
     var hasDataFails = false
     var candidatesFail = false
     var relinkFails = false
@@ -41,7 +42,10 @@ actor RecordingSync: ProgressSyncService {
     func save(_ progress: ReadingProgress) async throws { try await inner.save(progress) }
     func pullOnLaunch() async throws { try await inner.pullOnLaunch() }
     func pullOnOpen(for bookKey: BookKey) async throws -> ReadingProgress? { try await inner.pullOnOpen(for: bookKey) }
-    func flush() async throws { try await inner.flush() }
+    func flush() async throws {
+        flushes += 1
+        try await inner.flush()
+    }
     func library() async throws -> SyncedLibrary? { try await inner.library() }
     func save(_ library: SyncedLibrary) async throws { try await inner.save(library) }
     func settings() async throws -> SyncedReaderSettings? { try await inner.settings() }

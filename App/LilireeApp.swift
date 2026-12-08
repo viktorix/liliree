@@ -2,6 +2,7 @@ import CloudClient
 import Core
 import CoreMocks
 import LibraryUI
+import MoonImport
 import ReaderUI
 import SwiftUI
 import SyncEngine
@@ -74,7 +75,10 @@ struct LilireeApp: App {
             RootView(
                 library: library, accounts: accounts, login: login,
                 readerSettings: readerSettings, sync: sync, typography: typography, relink: relink,
-                network: network, mockCloud: backend.mockCloud
+                network: network, mockCloud: backend.mockCloud,
+                // Built each time the import screen opens, for the account signed in then. The
+                // account's general storage: Moon+'s folder is outside the sync folder.
+                moonImporter: { [backend] account in MoonProgressImporter(cloud: backend.cloud(for: account), sync: sync.service) }
             )
                 .onChange(of: accounts.account) { _, account in
                     // Signed in or out: the library and sync talk to the new account (or none).
@@ -197,6 +201,7 @@ struct RootView: View {
     let relink: RelinkCoordinator
     let network: NetworkWatcher
     let mockCloud: MockCloudFileService?
+    let moonImporter: (CloudAccount) -> any ProgressImporter
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [Book] = []
@@ -265,7 +270,10 @@ struct RootView: View {
             if new.isEmpty, !old.isEmpty { sync.flushInBackground() }
         }
         .sheet(isPresented: $showingSettings) {
-            SettingsView(library: library, accounts: accounts, login: login, readerSettings: readerSettings, sync: sync, typography: typography)
+            SettingsView(
+                library: library, accounts: accounts, login: login, readerSettings: readerSettings,
+                sync: sync, typography: typography, moonImporter: moonImporter
+            )
         }
         .sheet(isPresented: $showingSignIn) {
             SignInView(login: login) { accounts.signedIn($0) }
@@ -324,6 +332,10 @@ struct RootView: View {
     /// - With `-LilireeUseMocks YES`: `-LilireeMockBooks 1500` adds that many books with covers to the mock server's
     ///   `/Books`, and `-LilireeMockLatency 0.3` delays every mock call (seconds), to check
     ///   that the grid stays smooth while covers load.
+    /// - With `-LilireeUseMocks YES`: `-LilireeMockMoon YES` adds a Moon+ Reader folder to the mock
+    ///   server (`/Apps/Books/.Moon+`) with positions for both samples (EPUB 42%, PDF page 2) and a
+    ///   book that isn't in the library, and an empty `Backup` folder, for Settings → "Import from
+    ///   Moon+ Reader".
     private func handleLaunchArguments() async {
         let defaults = UserDefaults.standard
         showingSignIn = defaults.bool(forKey: "LilireeShowSignIn")
@@ -344,6 +356,19 @@ struct RootView: View {
                     bookKey: key, locator: BookLocator(totalProgression: percent), percent: percent,
                     updatedAt: .now, deviceName: "iPad", deviceID: "mock-ipad"))
             }
+        }
+        if let mockCloud, defaults.bool(forKey: "LilireeMockMoon") {
+            // Moon+ cache files: "<file name>.po" holding "<n>*<position>:<percent>%".
+            let moon = "/Apps/Books/.Moon+"
+            let positions = [
+                ("A Small Sample Book.epub", "1*0@0#0:42.0%"),
+                ("A Small Sample PDF.pdf", "1*1:50.0%"),
+                ("Not In Library.epub", "1*0@0#0:10.0%"),
+            ]
+            for (name, position) in positions {
+                await mockCloud.addFile("\(moon)/Cache/\(name).po", data: Data(position.utf8))
+            }
+            await mockCloud.addFolder("\(moon)/Backup")
         }
         if let mockCloud {
             let latency = defaults.double(forKey: "LilireeMockLatency")
@@ -381,6 +406,8 @@ struct SettingsView: View {
     @Bindable var readerSettings: ReaderSettings
     let sync: SyncController
     let typography: TypographySync
+    /// The account's Moon+ importer, made when the import screen opens.
+    let moonImporter: (CloudAccount) -> any ProgressImporter
     @Environment(\.dismiss) private var dismiss
     @State private var showingSignIn = false
     @State private var confirmingSignOut = false
@@ -404,22 +431,16 @@ struct SettingsView: View {
                         Text(sync.statusLines.joined(separator: "\n"))
                     }
                 }
-                if accounts.account != nil {
+                if let account = accounts.account {
                     Section("Library") {
                         NavigationLink {
                             LibraryFoldersView(store: library)
                         } label: {
                             LabeledContent("Library Folders", value: library.folders.count, format: .number)
                         }
-                        #if DEBUG
-                        // Runs on the mock importer until MoonImport is wired into the App (phase 2,
-                        // "Moon+ progress import" wiring task). Import writes to a throwaway mock sync
-                        // service, never the account's; the preview only reads the real positions.
-                        // Release builds don't show the row yet.
                         NavigationLink("Import from Moon+ Reader") {
-                            MoonImportView(importer: MockProgressImporter(sync: MockProgressSyncService()), library: library, sync: sync.service)
+                            MoonImportView(makeImporter: { moonImporter(account) }, library: library, sync: sync.service)
                         }
-                        #endif
                     }
                     if let configuration = sync.configuration {
                         SyncSettingsSection(configuration: configuration, library: library, sync: sync, typography: typography)

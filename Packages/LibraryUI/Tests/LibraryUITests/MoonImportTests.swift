@@ -185,6 +185,39 @@ import Testing
         #expect(try await sync.progress(for: read.key!)?.percent == 0.3)
     }
 
+    @Test func importUploadsOnceOnlyWhenSomethingWasApplied() async {
+        let inner = sync()
+        let recording = RecordingSync(inner)
+        let books = [fresh, read, older, remote]
+        let applied = MoonImportModel(
+            importer: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: inner),
+            books: { books }, sync: recording
+        )
+        applied.start()
+        await applied.waitForLoad()
+        #expect(await recording.flushes == 0)
+        await applied.apply()
+        await applied.waitForFlush()
+        #expect(applied.results?.imported == 2)
+        #expect(await recording.flushes == 1)
+
+        let skippedInner = sync()
+        let skippedRecording = RecordingSync(skippedInner)
+        let skipped = MoonImportModel(
+            importer: FlakyImporter(
+                base: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: skippedInner),
+                outcomes: { _ in .failed(message: "Couldn't save.") }
+            ),
+            books: { books }, sync: skippedRecording
+        )
+        skipped.start()
+        await skipped.waitForLoad()
+        await skipped.apply()
+        await skipped.waitForFlush()
+        #expect(skipped.results?.imported == 0)
+        #expect(await skippedRecording.flushes == 0)
+    }
+
     @Test func applyRunsOnce() async {
         let importer = FlakyImporter(base: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync()))
         let (model, _) = await loaded(importer: importer)
@@ -221,6 +254,46 @@ import Testing
         #expect(model.results == .init(imported: 0, skipped: 2, failures: []))
     }
 
+    // MARK: Making the importer
+
+    /// A factory for the mock importer that counts its calls.
+    func countingFactory(sync: MockProgressSyncService) -> ImporterFactory {
+        ImporterFactory(MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync))
+    }
+
+    @Test func anUnstartedModelDoesntMakeTheImporter() {
+        let factory = countingFactory(sync: sync())
+        let books = [fresh, read, older, remote]
+        _ = MoonImportModel(makeImporter: factory.make, books: { books }, sync: sync())
+        #expect(factory.calls == 0)
+    }
+
+    @Test func startThenApplyMakesTheImporterOnce() async {
+        let sync = sync()
+        let factory = countingFactory(sync: sync)
+        let books = [fresh, read, older, remote]
+        let model = MoonImportModel(makeImporter: factory.make, books: { books }, sync: sync)
+        model.start()
+        #expect(factory.calls == 1)
+        await model.waitForLoad()
+        await model.apply()
+        #expect(model.results?.imported == 2)
+        #expect(factory.calls == 1)
+    }
+
+    @Test func choosingAFolderAfterStartDoesntMakeAnotherImporter() async {
+        let sync = sync()
+        let factory = countingFactory(sync: sync)
+        let books = [fresh, read, older, remote]
+        let model = MoonImportModel(makeImporter: factory.make, books: { books }, sync: sync)
+        model.start()
+        await model.waitForLoad()
+        model.choose(folder: "/Picked/.Moon+")
+        await model.waitForLoad()
+        #expect(model.folder == .found("/Picked/.Moon+"))
+        #expect(factory.calls == 1)
+    }
+
     // MARK: Folder picker
 
     @Test func moonFolderShowsOnlyForTheSourcePicker() async throws {
@@ -238,6 +311,21 @@ import Testing
         #expect(library == ["Books"])
         #expect(LibraryStore.isMoonFolder(".MOON+"))
         #expect(!LibraryStore.isMoonFolder(".Moon+Backup"))
+    }
+}
+
+/// Hands out an importer and counts how often it was asked.
+final class ImporterFactory {
+    let importer: any ProgressImporter
+    private(set) var calls = 0
+
+    init(_ importer: any ProgressImporter) { self.importer = importer }
+
+    var make: () -> any ProgressImporter {
+        { [self] in
+            calls += 1
+            return importer
+        }
     }
 }
 
