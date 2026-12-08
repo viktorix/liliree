@@ -8,19 +8,24 @@ import SwiftUI
 /// Each visit starts over with a new model. SwiftUI keeps a pushed view's state when the same
 /// link is opened again, which would show the last visit's preview or results.
 public struct MoonImportView: View {
-    private let importer: any ProgressImporter
+    private let makeImporter: () -> any ProgressImporter
     private let library: LibraryStore
     private let sync: any ProgressSyncService
     @State private var visit = UUID()
 
-    public init(importer: any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
-        self.importer = importer
+    /// `makeImporter` runs once per visit, when the screen starts loading (see `MoonImportModel`).
+    public init(makeImporter: @escaping () -> any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
+        self.makeImporter = makeImporter
         self.library = library
         self.sync = sync
     }
 
+    public init(importer: any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
+        self.init(makeImporter: { importer }, library: library, sync: sync)
+    }
+
     public var body: some View {
-        MoonImportScreen(model: MoonImportModel(importer: importer, library: library, sync: sync), store: library)
+        MoonImportScreen(model: MoonImportModel(makeImporter: makeImporter, library: library, sync: sync), store: library)
             .id(visit)
             .onDisappear { visit = UUID() }
     }
@@ -33,7 +38,8 @@ private struct MoonImportScreen: View {
     @State private var confirmingOverwrite = false
     @Environment(\.dismiss) private var dismiss
 
-    /// Only the first model for a visit is kept; later ones are dropped unused.
+    /// Only the first model for a visit is kept. Later ones are dropped before they make an
+    /// importer, so rebuilding one costs nothing.
     init(model: MoonImportModel, store: LibraryStore) {
         _model = State(initialValue: model)
         self.store = store

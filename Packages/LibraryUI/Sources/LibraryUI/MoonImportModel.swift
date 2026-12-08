@@ -51,20 +51,41 @@ public final class MoonImportModel {
     public private(set) var isApplying = false
     public private(set) var results: Results?
 
-    private let importer: any ProgressImporter
+    /// Made on first use and kept, so a model SwiftUI builds and drops costs nothing.
+    @ObservationIgnored private let makeImporter: () -> any ProgressImporter
+    @ObservationIgnored private var madeImporter: (any ProgressImporter)?
     private let books: @MainActor () -> [Book]
     private let sync: any ProgressSyncService
     private var loadTask: Task<Void, Never>?
     private var flushTask: Task<Void, Never>?
 
-    public convenience init(importer: any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
-        self.init(importer: importer, books: { library.books }, sync: sync)
+    /// `makeImporter` runs once, the first time the model needs the importer (`start()`,
+    /// `choose(folder:)` or `apply()`), not here: the init does no I/O.
+    public convenience init(
+        makeImporter: @escaping () -> any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService
+    ) {
+        self.init(makeImporter: makeImporter, books: { library.books }, sync: sync)
     }
 
-    init(importer: any ProgressImporter, books: @escaping @MainActor () -> [Book], sync: any ProgressSyncService) {
-        self.importer = importer
+    public convenience init(importer: any ProgressImporter, library: LibraryStore, sync: any ProgressSyncService) {
+        self.init(makeImporter: { importer }, library: library, sync: sync)
+    }
+
+    convenience init(importer: any ProgressImporter, books: @escaping @MainActor () -> [Book], sync: any ProgressSyncService) {
+        self.init(makeImporter: { importer }, books: books, sync: sync)
+    }
+
+    init(makeImporter: @escaping () -> any ProgressImporter, books: @escaping @MainActor () -> [Book], sync: any ProgressSyncService) {
+        self.makeImporter = makeImporter
         self.books = books
         self.sync = sync
+    }
+
+    private var importer: any ProgressImporter {
+        if let madeImporter { return madeImporter }
+        let importer = makeImporter()
+        madeImporter = importer
+        return importer
     }
 
     // MARK: Loading
@@ -112,6 +133,7 @@ public final class MoonImportModel {
     }
 
     private func load(folder path: String?) {
+        _ = importer
         loadTask?.cancel()
         isLoading = true
         errorMessage = nil

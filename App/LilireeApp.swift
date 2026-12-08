@@ -439,7 +439,7 @@ struct SettingsView: View {
                             LabeledContent("Library Folders", value: library.folders.count, format: .number)
                         }
                         NavigationLink("Import from Moon+ Reader") {
-                            MoonImportDestination(make: { moonImporter(account) }, library: library, sync: sync.service)
+                            MoonImportView(makeImporter: { moonImporter(account) }, library: library, sync: sync.service)
                         }
                     }
                     if let configuration = sync.configuration {
@@ -486,16 +486,5 @@ struct SettingsView: View {
             await sync.setAccount(nil, books: books)
             try? await login.signOut(account)
         }
-    }
-}
-
-/// Makes the importer when the screen is shown, not when Settings lists the row.
-private struct MoonImportDestination: View {
-    let make: () -> any ProgressImporter
-    let library: LibraryStore
-    let sync: any ProgressSyncService
-
-    var body: some View {
-        MoonImportView(importer: make(), library: library, sync: sync)
     }
 }
