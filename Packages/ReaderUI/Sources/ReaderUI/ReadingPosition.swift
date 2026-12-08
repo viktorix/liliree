@@ -230,12 +230,24 @@ struct ProgressSaveGate {
 
 extension Publication {
     /// A Readium locator for a saved position. A percent-only position (from an import) is
-    /// located by its total progression. `nil` if it can't be resolved.
+    /// located by its total progression. So is a locator whose `href` isn't in this
+    /// publication's reading order, or that Readium can't read: an imported `href` worked out
+    /// from the file may not match, and Readium would otherwise open the book at the start.
+    /// `nil` if it can't be resolved.
     func resolve(_ locator: BookLocator) async -> Locator? {
         if let progression = locator.unresolvedTotalProgression {
-            guard (0 ... 1).contains(progression) else { return nil }
-            return await locate(progression: progression)
+            return await locate(totalProgression: progression)
         }
-        return (try? Locator(locator)) ?? nil
+        if let converted = (try? Locator(locator)) ?? nil,
+           readingOrder.contains(where: { $0.url().isEquivalentTo(converted.href) }) {
+            return converted
+        }
+        guard let progression = locator.locations.totalProgression else { return nil }
+        return await locate(totalProgression: progression)
+    }
+
+    private func locate(totalProgression progression: Double) async -> Locator? {
+        guard (0 ... 1).contains(progression) else { return nil }
+        return await locate(progression: progression)
     }
 }

@@ -212,6 +212,49 @@ private func offer(page: Int?, percent: Double, device: String = "iPad") -> Read
         let last = try #require(try await publication.positions().get().last)
         #expect(await publication.resolve(try BookLocator(last)) == last)
     }
+
+    // MARK: Unknown href
+
+    @Test func unknownHrefFallsBackToTotalProgression() async throws {
+        let publication = try await PublicationLoader().open(fileAt: SampleBooks.epubURL)
+        let imported = BookLocator(
+            href: "OEBPS/missing-chapter.xhtml", type: "application/xhtml+xml",
+            locations: .init(progression: 0.3, totalProgression: 0.75)
+        )
+        let resolved = try #require(await publication.resolve(imported))
+        let expected = try #require(await publication.locate(progression: 0.75))
+        #expect(resolved.href.isEquivalentTo(expected.href))
+        #expect(publication.readingOrder.contains { $0.url().isEquivalentTo(resolved.href) })
+    }
+
+    @Test func unknownHrefWithoutTotalProgressionIsNil() async throws {
+        let publication = try await PublicationLoader().open(fileAt: SampleBooks.epubURL)
+        let imported = BookLocator(
+            href: "OEBPS/missing-chapter.xhtml", type: "application/xhtml+xml",
+            locations: .init(progression: 0.3)
+        )
+        #expect(await publication.resolve(imported) == nil)
+    }
+
+    @Test func unknownHrefWithOutOfRangeTotalProgressionIsNil() async throws {
+        let publication = try await PublicationLoader().open(fileAt: SampleBooks.epubURL)
+        let imported = BookLocator(
+            href: "OEBPS/missing-chapter.xhtml", type: "application/xhtml+xml",
+            locations: .init(totalProgression: 1.5)
+        )
+        #expect(await publication.resolve(imported) == nil)
+    }
+
+    @Test func knownHrefIsUnchanged() async throws {
+        let publication = try await PublicationLoader().open(fileAt: SampleBooks.epubURL)
+        let position = try #require(try await publication.positions().get().first)
+        var locator = try BookLocator(position)
+        // A total progression that points elsewhere must not move a valid locator.
+        locator.locations.totalProgression = 0.9
+        let resolved = try #require(await publication.resolve(locator))
+        #expect(resolved.href.isEquivalentTo(position.href))
+        #expect(resolved.locations.totalProgression == 0.9)
+    }
 }
 
 /// A sync service whose `pullOnOpen` takes a while.
