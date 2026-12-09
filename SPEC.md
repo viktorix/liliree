@@ -87,7 +87,7 @@ Packages/
   - **Book key:** SHA-256 of the file contents, computed on download. Same on every server and device, survives renames and moves. Used as the sync key.
   - **Nextcloud file ID** (`oc:fileid`), when available: fast lookup, and re-links a book whose file changed (e.g. Calibre edited its metadata, so the hash changed). Not required, so generic WebDAV and other sources work.
   - **Fallback match:** EPUB identifier (ISBN/UUID) + file name, when hash and file ID both miss.
-  - **Moon+ import:** matches by file name.
+  - **Moon+ import:** matches by server path first, then by file name.
   - Before download, the library tracks books by source path only.
 - **ReadingProgress:** book ID, Readium locator, percent, position index, updated-at timestamp, device name.
 - **StopMarker:** book ID, Readium locator, created-at timestamp.

@@ -7,7 +7,10 @@ import Testing
 struct MoonProgressImporterTests {
     private let root = "/Apps/Books/.Moon+"
     private let earlier = Date(timeIntervalSince1970: 100)
+    private let backupDate = Date(timeIntervalSince1970: 200)
     private let later = Date(timeIntervalSince1970: 300)
+    private let atlasName = "Café Atlas.epub"
+    private let atlasPath = "/Collection/Café Atlas.epub"
 
     @Test func locatesFirstCandidateWithAMoonFolder() async throws {
         let cloud = RecordingCloud()
@@ -37,7 +40,10 @@ struct MoonProgressImporterTests {
         for folder in [root, root + "/Cache", root + "/Backup/"] {
             let preview = try await importer.preview(folder: folder, library: [], localProgress: [:])
             #expect(preview.sourceName == "Moon+ Reader")
-            #expect(preview.unmatched.map(\.fileName) == ["One.pdf"])
+            #expect(preview.unmatched.isEmpty)
+            #expect(preview.sourceDate == nil)
+            let matched = try await importer.preview(folder: folder, library: [book("One.pdf", .pdf)], localProgress: [:])
+            #expect(matched.matches.map(\.imported.fileName) == ["One.pdf"])
         }
         await cloud.mock.addFolder("/Other")
         await cloud.mock.addFile("/Other/Cache", data: Data())
@@ -81,40 +87,57 @@ struct MoonProgressImporterTests {
             href: "publication.pdf", type: "application/pdf", locations: .init(totalProgression: 1, position: 3)
         ))
         #expect(preview.matches.last?.imported.updatedAt == earlier)
+        #expect(preview.unreadable == 1)
         #expect(await cloud.peakReads == 4)
         #expect(await cloud.mutations == 0)
     }
 
     enum CacheFailure: CaseIterable {
-        case malformed, oversizedListing, oversizedRead, unreadable
+        case malformed, oversizedListing, oversizedRead, duplicate, unreadable
     }
 
     @Test(arguments: CacheFailure.allCases)
-    func skippedCacheDoesNotFallBackToBackup(_ failure: CacheFailure) async throws {
+    func skippedCacheKeepsBackupPosition(_ failure: CacheFailure) async throws {
         let cloud = RecordingCloud()
-        try await backup("latest.mrpro", to: cloud, at: later)
-        let name = "BACKUP.PDF"
-        let valid = "1*2:25%"
+        try await backup("latest.mrpro", to: cloud, at: backupDate)
+        let name = atlasName.uppercased()
+        let valid = "1*1@0#2:25%"
         switch failure {
         case .malformed:
-            await cache(name, "1*broken", in: cloud)
+            await cache(name, "1*broken", in: cloud, at: later)
         case .oversizedListing:
-            await cache(name, valid + String(repeating: " ", count: 4 * 1024), in: cloud)
+            await cache(name, valid + String(repeating: " ", count: 4 * 1024), in: cloud, at: later)
         case .oversizedRead:
-            await cache(name, valid, in: cloud)
+            await cache(name, valid, in: cloud, at: later)
             await cloud.setOversizedRead(name + ".po")
+        case .duplicate:
+            await cache(name, valid, in: cloud, at: later)
+            await cache(atlasName, valid, in: cloud, at: later)
         case .unreadable:
-            await cache(name, valid, in: cloud)
+            await cache(name, valid, in: cloud, at: later)
             await cloud.setReadFailure(CloudError.server(statusCode: 500), for: name + ".po")
         }
 
         let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
-        let preview = try await importer.preview(folder: root, library: [book("Backup.pdf", .pdf)], localProgress: [:])
-        #expect(preview.matches.isEmpty)
-        #expect(preview.unmatched.map(\.fileName) == ["backup-newer.pdf", "cache-newer.pdf", "equal-paths.pdf", "identical.pdf"])
-        let sources = try await importer.readPositions(in: root)
-        // The backup fixture contributes three skipped records and the cache contributes one.
-        #expect(sources.skipped == 4)
+        let preview = try await importer.preview(folder: root, library: [book(atlasName, .epub)], localProgress: [:])
+        #expect(preview.matches.map(\.imported.percent) == [0.22])
+        #expect(preview.matches.first?.imported.updatedAt == nil)
+        #expect(preview.unreadable == (failure == .unreadable ? 1 : 0))
+        if failure == .unreadable { #expect(await cloud.readAttempts[name + ".po"] == 2) }
+    }
+
+    @Test func retryUsesCachePositionAfterATransientFailure() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: backupDate)
+        let name = atlasName + ".po"
+        try await addOverlay(at: later, to: cloud)
+        await cloud.setReadFailure(CloudError.server(statusCode: 503), for: name, times: 1)
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        let preview = try await importer.preview(folder: root, library: [book(atlasName, .epub)], localProgress: [:])
+        #expect(preview.matches.map(\.imported.percent) == [0.33])
+        #expect(preview.matches.first?.imported.updatedAt == later)
+        #expect(preview.unreadable == 0)
+        #expect(await cloud.readAttempts[name] == 2)
     }
 
     @Test func cacheReadGoingOfflineFailsPreview() async throws {
@@ -127,7 +150,8 @@ struct MoonProgressImporterTests {
         await #expect(throws: CloudError.offline) {
             try await importer.preview(folder: root, library: [], localProgress: [:])
         }
-        #expect(await cloud.downloads.isEmpty)
+        #expect(await cloud.downloads.map(\.path) == [root + "/Backup/latest.mrpro"])
+        #expect(await cloud.readAttempts["Backup.pdf.po"] == 1)
     }
 
     @Test func cancelledCacheReadFailsPreview() async throws {
@@ -140,30 +164,113 @@ struct MoonProgressImporterTests {
         }
     }
 
-    @Test func choosesNewestBackupAndUsesCacheWhenPositionsAgree() async throws {
+    @Test func emptyCacheUsesBackupAndListsOnlyFilesStillOnTheServerAsUnmatched() async throws {
         let cloud = RecordingCloud()
-        try await backup("a-latest.mrpro", to: cloud, at: earlier.addingTimeInterval(50))
-        await cloud.mock.addFile(root + "/Backup/z-older.mrpro", data: Data(), modifiedAt: earlier)
-        await cache("cache-only.pdf", "1*1:11%", in: cloud)
-        await cache("cache-newer.pdf", "1*3:33%", in: cloud, at: later)
-        await cache("backup-newer.pdf", "1*3:33%", in: cloud)
-        await cache("identical.pdf", "1*2:22.0%", in: cloud)
+        try await backup("latest.mrpro", to: cloud, at: backupDate)
+        await cloud.mock.addFolder(root + "/Cache")
+        await cloud.mock.addFile("/Shelf One/Unlisted #1.pdf", data: Data())
+        await cloud.mock.addFile("/Shelf One/Paper.mobi", data: Data())
+        await cloud.mock.addFolder("/Shelf One/Removed.pdf")
+        let atlas = book(atlasName, .epub, path: "/Collection/Cafe\u{301} Atlas.epub")
+        let echo = book("Echo.epub", .epub)
+        let pocket = book("Pocket.pdf", .pdf)
+        let library = [
+            book(atlasName, .epub, path: "/collection/" + atlasName),
+            book(atlasName, .epub), atlas, echo, pocket, book("Orphan.epub", .epub),
+        ]
         let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
-        let preview = try await importer.preview(folder: root, library: [], localProgress: [:])
-        let entries = Dictionary(uniqueKeysWithValues: preview.unmatched.map { ($0.fileName, $0) })
-        #expect(entries.count == 6)
-        #expect(entries["cache-only.pdf"]?.percent == 0.11)
-        #expect(entries["backup.pdf"]?.percent == 0.22)
-        #expect(entries["cache-newer.pdf"]?.percent == 0.33)
-        #expect(entries["backup-newer.pdf"]?.percent == 0.22)
-        #expect(entries["backup-newer.pdf"]?.updatedAt == nil)
-        #expect(entries["identical.pdf"]?.updatedAt == earlier)
-        #expect(entries["equal-paths.pdf"]?.percent == 0.22)
-        #expect(entries["collision.pdf"] == nil)
-        #expect(entries["bad-value.pdf"] == nil)
-        #expect(entries["ignore.pdfpdf"] == nil)
+        let preview = try await importer.preview(folder: root, library: library, localProgress: [:])
+        #expect(preview.sourceDate == backupDate)
+        #expect(preview.matches.map(\.id) == [atlas.id, echo.id, pocket.id])
+        #expect(preview.matches.map(\.imported.percent) == [0.22, 0.56, 0.44])
+        #expect(preview.matches.map(\.imported.serverPath) == [atlasPath, "/Collection/Echo.epub", nil])
+        #expect(preview.matches.allSatisfy { $0.imported.updatedAt == nil })
+        #expect(preview.unmatched.map(\.fileName) == ["Unlisted #1.pdf"])
+        #expect(preview.unmatched.map(\.serverPath) == ["/Shelf One/Unlisted #1.pdf"])
+        #expect(preview.unmatched.map(\.percent) == [0.35])
+        #expect(await cloud.listAttempts["/Shelf One"] == 1)
+        #expect(await cloud.listAttempts["/Missing"] == 1)
+        #expect(await cloud.listAttempts["/Collection"] == nil)
+        #expect(await cloud.mutations == 0)
+
+        let sources = try await importer.readPositions(in: root)
+        #expect(sources.skipped == 3) // One key without a row and two ambiguous Fork positions.
+    }
+
+    @Test func sameNamePositionsPreferTheRowWhoseServerPathIsInTheLibrary() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: backupDate)
+        let fork = book("Fork.epub", .epub, path: "/Two/Fork.epub")
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        let preview = try await importer.preview(folder: root, library: [fork], localProgress: [:])
+        #expect(preview.matches.map(\.id) == [fork.id])
+        #expect(preview.matches.first?.imported.percent == 0.64)
+        #expect(preview.matches.first?.imported.serverPath == "/Two/Fork.epub")
+    }
+
+    @Test func cacheSelectsTheServerRowForASharedName() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: backupDate)
+        await cache("ECHO.EPUB", "1*1@0#2:91%", in: cloud, at: later)
+        await cache("Fork.epub", "1*1@0#2:92%", in: cloud, at: later)
+        let echo = book("Echo.epub", .epub, path: "/Collection/Echo.epub")
+        let fork = book("Fork.epub", .epub, path: "/Two/Fork.epub")
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        let preview = try await importer.preview(folder: root, library: [echo, fork], localProgress: [:])
+        #expect(preview.matches.map(\.id) == [echo.id, fork.id])
+        #expect(preview.matches.map(\.imported.percent) == [0.91, 0.64])
+        #expect(preview.matches.map(\.imported.serverPath) == ["/Collection/Echo.epub", "/Two/Fork.epub"])
+    }
+
+    @Test func offlineOrCancellationWhileListingABookFolderFailsPreview() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: backupDate)
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        let library = [book(atlasName, .epub), book("Echo.epub", .epub)]
+        await cloud.setListFailure(CloudError.offline, for: "/Shelf One")
+        await #expect(throws: CloudError.offline) {
+            try await importer.preview(folder: root, library: library, localProgress: [:])
+        }
+        await cloud.setListFailure(CancellationError(), for: "/Shelf One")
+        await #expect(throws: CancellationError.self) {
+            try await importer.preview(folder: root, library: library, localProgress: [:])
+        }
+    }
+
+    @Test func backupGoingOfflineFailsPreview() async throws {
+        let cloud = RecordingCloud()
+        try await backup("latest.mrpro", to: cloud, at: backupDate)
+        await cache("Other.pdf", "1*3:30%", in: cloud)
+        await cloud.setListFailure(CloudError.offline, for: root + "/Backup")
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        await #expect(throws: CloudError.offline) {
+            try await importer.preview(folder: root, library: [], localProgress: [:])
+        }
+    }
+
+    @Test func backupIsTheBaseAndOnlyNewerCacheOverlaysIt() async throws {
+        let cloud = RecordingCloud()
+        try await backup("a-latest.mrpro", to: cloud, at: backupDate)
+        await cloud.mock.addFile(root + "/Backup/z-older.mrpro", data: Data(), modifiedAt: earlier)
+        await cache("New Arrival.pdf", "1*1:11%", in: cloud)
+        await cache("Unknown Arrival.pdf", "1*1:12%", in: cloud)
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+        let atlas = book(atlasName, .epub)
+        let arrival = book("New Arrival.pdf", .pdf)
+        for (date, percent, updatedAt) in [(earlier, 0.22, nil), (backupDate, 0.22, nil), (later, 0.33, later)] {
+            try await addOverlay(at: date, to: cloud)
+            let preview = try await importer.preview(folder: root, library: [atlas, arrival], localProgress: [:])
+            #expect(preview.sourceDate == backupDate)
+            #expect(preview.matches.map(\.id) == [atlas.id, arrival.id])
+            #expect(preview.matches.map(\.imported.percent) == [percent, 0.11])
+            #expect(preview.matches.first?.imported.updatedAt == updatedAt)
+            #expect(preview.matches.first?.imported.serverPath == atlasPath)
+            #expect(preview.matches.last?.imported.serverPath == nil)
+            #expect(preview.unmatched.isEmpty)
+        }
         let downloads = await cloud.downloads
-        #expect(downloads.map(\.path) == [root + "/Backup/a-latest.mrpro"])
+        #expect(downloads.count == 3)
+        #expect(downloads.allSatisfy { $0.path == root + "/Backup/a-latest.mrpro" })
         #expect(downloads.allSatisfy { !FileManager.default.fileExists(atPath: $0.destination.path) })
         #expect(await cloud.mutations == 0)
     }
@@ -171,27 +278,31 @@ struct MoonProgressImporterTests {
     @Test func cacheSurvivesAbsentOversizedOrCorruptBackup() async throws {
         let cloud = RecordingCloud()
         await cache("CacheBook.pdf", "1*1:11%", in: cloud)
+        await cache("Unknown.pdf", "1*1:19%", in: cloud)
         let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
-        let preview = try await importer.preview(folder: root, library: [], localProgress: [:])
-        #expect(preview.unmatched.map(\.fileName) == ["CacheBook.pdf"])
+        let library = [book("CacheBook.pdf", .pdf), book("Backup.pdf", .pdf)]
+        func checkCacheOnly() async throws {
+            let preview = try await importer.preview(folder: root, library: library, localProgress: [:])
+            #expect(preview.matches.map(\.imported.fileName) == ["CacheBook.pdf"])
+            #expect(preview.unmatched.isEmpty)
+            #expect(preview.sourceDate == nil)
+        }
+        try await checkCacheOnly()
 
         let backupPath = root + "/Backup/Corrupt.mrpro"
         await cloud.mock.addFile(backupPath, data: Data("not a ZIP".utf8), modifiedAt: later)
         await cloud.setOversizedBackup(true)
-        let oversized = try await importer.preview(folder: root, library: [], localProgress: [:])
-        #expect(oversized.unmatched.map(\.fileName) == ["CacheBook.pdf"])
+        try await checkCacheOnly()
         #expect(await cloud.downloads.isEmpty)
 
         await cloud.setOversizedBackup(false)
-        let corrupt = try await importer.preview(folder: root, library: [], localProgress: [:])
-        #expect(corrupt.unmatched.map(\.fileName) == ["CacheBook.pdf"])
+        try await checkCacheOnly()
         let download = try #require(await cloud.downloads.first)
         #expect(!FileManager.default.fileExists(atPath: download.destination.path))
 
-        let missingCatalog = try Data(contentsOf: fixture("missing-catalog", "mrpro"))
+        let missingCatalog = try Data(contentsOf: fixture("progress-only", "mrpro"))
         await cloud.mock.addFile(backupPath, data: missingCatalog, modifiedAt: later)
-        let noCatalog = try await importer.preview(folder: root, library: [], localProgress: [:])
-        #expect(noCatalog.unmatched.map(\.fileName) == ["CacheBook.pdf"])
+        try await checkCacheOnly()
     }
 
     @Test func matchesFullNormalizedNamesAndRejectsBothFormatMismatches() async throws {
@@ -211,16 +322,14 @@ struct MoonProgressImporterTests {
         let preview = try await MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
             .preview(folder: root, library: books, localProgress: [:])
         #expect(preview.matches.map(\.book.id) == [books[0].id])
-        #expect(preview.unmatched.map(\.fileName) == [
-            "Duplicate.pdf", "Same Stem.pdf", "Unsupported.mobi", "Unsupported.txt",
-        ])
+        #expect(preview.unmatched.isEmpty)
     }
 
     @Test func backupDateNeverAuthorizesOverwriteAndApplyPreservesOrder() async throws {
         let cloud = RecordingCloud()
         try await backup("latest.mrpro", to: cloud, at: later)
         await cache("NoKey.pdf", "1*0:10%", in: cloud)
-        let book = book("Backup.pdf", .pdf)
+        let book = book(atlasName, .epub)
         let noKey = Book(source: .init(provider: .nextcloud, path: "/Books/NoKey.pdf"), format: .pdf, title: "NoKey")
         let key = try #require(book.key)
         let current = ReadingProgress(bookKey: key, locator: .init(totalProgression: 0.9),
@@ -280,8 +389,8 @@ struct MoonProgressImporterTests {
         }
     }
 
-    private func book(_ name: String, _ format: BookFormat, localFileURL: URL? = nil) -> Book {
-        Book(key: .init(rawValue: name), source: .init(provider: .nextcloud, path: "/Books/" + name),
+    private func book(_ name: String, _ format: BookFormat, path: String? = nil, localFileURL: URL? = nil) -> Book {
+        Book(key: .init(rawValue: name), source: .init(provider: .nextcloud, path: path ?? "/Books/" + name),
              format: format, title: name, localFileURL: localFileURL)
     }
 
@@ -294,8 +403,13 @@ struct MoonProgressImporterTests {
     }
 
     private func backup(_ name: String, to cloud: RecordingCloud, at date: Date) async throws {
-        let data = try Data(contentsOf: fixture("progress-only", "mrpro"))
+        let data = try Data(contentsOf: fixture("server-paths", "mrpro"))
         await cloud.mock.addFile(root + "/Backup/" + name, data: data, modifiedAt: date)
+    }
+
+    private func addOverlay(at date: Date, to cloud: RecordingCloud) async throws {
+        let data = try Data(contentsOf: fixture("overlay", "po"))
+        await cloud.mock.addFile(root + "/Cache/" + atlasName + ".po", data: data, modifiedAt: date)
     }
 }
 
@@ -304,18 +418,27 @@ private actor RecordingCloud: CloudFileService {
     private(set) var downloads: [(path: String, destination: URL)] = []
     private(set) var mutations = 0
     private(set) var peakReads = 0
+    private(set) var listAttempts: [String: Int] = [:]
+    private(set) var readAttempts: [String: Int] = [:]
     private var activeReads = 0
     private var oversizedBackup = false
-    private var readFailures: [String: any Error] = [:]
+    private var readFailures: [String: (error: any Error, times: Int)] = [:]
+    private var listFailures: [String: any Error] = [:]
     private var oversizedRead: String?
 
     func setOversizedBackup(_ value: Bool) { oversizedBackup = value }
 
-    func setReadFailure(_ error: any Error, for name: String) { readFailures[name] = error }
+    func setReadFailure(_ error: any Error, for name: String, times: Int = .max) {
+        readFailures[name] = (error, times)
+    }
+
+    func setListFailure(_ error: any Error, for path: String) { listFailures[path] = error }
 
     func setOversizedRead(_ name: String) { oversizedRead = name }
 
     func listFolder(at path: String) async throws -> [CloudItem] {
+        listAttempts[path, default: 0] += 1
+        if let error = listFailures[path] { throw error }
         let items = try await mock.listFolder(at: path)
         guard oversizedBackup else { return items }
         return items.map { item in
@@ -336,7 +459,8 @@ private actor RecordingCloud: CloudFileService {
         defer { activeReads -= 1 }
         let data = try await mock.readFile(at: path)
         let name = (path as NSString).lastPathComponent
-        if let error = readFailures[name] { throw error }
+        readAttempts[name, default: 0] += 1
+        if let failure = readFailures[name], readAttempts[name, default: 0] <= failure.times { throw failure.error }
         if name == oversizedRead { return data + Data(repeating: 0x20, count: 4 * 1024) }
         return data
     }

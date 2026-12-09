@@ -152,7 +152,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - With 3 progress books, 1 marker, 1 metadata override, all root files and 1 link: first launch = 6 lists + 10 reads + 1 heartbeat write; unchanged second within 24h = 6 lists + 0 reads + 0 writes. Stats remain on demand.
 
 ### MoonImport
-- `MoonProgressImporter` locates and previews Moon+ cache and backup progress and applies selections through `ProgressSyncService`. Backup positions have no import date, so replacing existing progress requires confirmation. Skipped cache entries block backup fallback for the same book. Offline and cancelled cache reads stop the preview.
+- `MoonProgressImporter` links positions in the newest Moon+ backup to catalog rows, matches by server path first, and verifies files before listing them as outside the library. Newer cache positions overlay the backup. The preview reports its backup date and cache files still unreadable after a retry. Backup positions have no per-book date, so replacing existing progress requires confirmation.
 - PDF imports use a Readium page locator. EPUB imports use total progression. The private smoke run resolved one of two sample EPUBs at the selected offset and confirmed neither against all recorded excerpts, so chapter and offset mapping is disabled.
 - Backup catalogs and annotations can be parsed. App integration and an annotation import contract are pending.
 

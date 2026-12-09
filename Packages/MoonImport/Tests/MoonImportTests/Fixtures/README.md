@@ -14,6 +14,14 @@ All paths, books, annotations and positions were written from scratch.
 - `progress-only.mrpro` has invented Android paths and preferences, including
   duplicate names, a malformed value and no catalog. AGPL-3.0-or-later with the
   repository's iOS exception, as are the two backup fixtures above.
+- `server-paths.mrpro` has a hand-authored catalog and positions for WebDAV and
+  phone-only books, an orphan preference, a MOBI, and a `.pdfpdf` companion key.
+  It covers equivalent Unicode spellings, a percent-encoded path in `tmpbooks`,
+  and pairs of different positions for the same file name. The tests supply the
+  mock server and library, including one file outside the library and two
+  missing files. `overlay.po` supplies a newer cache position for the atlas
+  entry when the mock gives it a modification date after the backup date.
+  Both fixtures are AGPL-3.0-or-later with the repository's iOS exception.
 - `Wonderland.epub` contains two short excerpts adapted from Lewis Carroll's
   *Alice's Adventures in Wonderland*, public domain in the United States.
   The fixture adds a minimal EPUB container, an encoded resource name and
