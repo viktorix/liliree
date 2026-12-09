@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import Synchronization
 import Observation
 import UIKit
 
@@ -336,9 +337,30 @@ public final class SyncController {
     /// Returns once the retry finished or the time is up; the retry itself carries on.
     public func retryLaunchPull(waitingUpTo timeout: Duration) async {
         guard let retry = startRetry(allowed: { true }) else { return }
-        let deadline = ContinuousClock.now + timeout
-        while launchPullRetry == retry, ContinuousClock.now < deadline, !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(50))
+        // Whichever ends first: the retry or the limit. Cancelling the loser (or the caller's
+        // task) ends only the wait, never the retry.
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { try? await Task.sleep(for: timeout) }
+            group.addTask { await Self.waitForCompletion(of: retry) }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    /// Returns when `task` finishes or the calling task is cancelled, whichever comes first.
+    /// Awaiting `task.value` alone would ignore cancellation; `task` itself isn't cancelled.
+    nonisolated private static func waitForCompletion(of task: Task<Bool, Never>) async {
+        let resumer = ResumeOnce()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                resumer.set(continuation)
+                Task {
+                    _ = await task.value
+                    resumer.resume()
+                }
+            }
+        } onCancel: {
+            resumer.resume()
         }
     }
 
@@ -593,5 +615,33 @@ public final class SyncController {
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             lastError = String(localized: "Last sync didn't finish: \(message)", bundle: .module)
         }
+    }
+}
+
+/// Resumes a continuation exactly once, whether `resume()` comes before or after `set(_:)`.
+private final class ResumeOnce: Sendable {
+    private enum State {
+        case waiting(CheckedContinuation<Void, Never>?)
+        case resumed
+    }
+
+    private let state = Mutex(State.waiting(nil))
+
+    func set(_ continuation: CheckedContinuation<Void, Never>) {
+        let resumeNow = state.withLock { state -> Bool in
+            guard case .waiting = state else { return true }
+            state = .waiting(continuation)
+            return false
+        }
+        if resumeNow { continuation.resume() }
+    }
+
+    func resume() {
+        let continuation = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            guard case let .waiting(continuation) = state else { return nil }
+            state = .resumed
+            return continuation
+        }
+        continuation?.resume()
     }
 }

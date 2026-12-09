@@ -82,6 +82,69 @@ echo "::group::Boot simulator"
 timed "Simulator boot wait" xcrun simctl bootstatus "$sim" -b
 echo "::endgroup::"
 
+# -quiet hides assertion messages, so the run writes a result bundle; on failure, its failing
+# tests are printed with their messages and source lines.
+result_bundle="$derived_data/TestResults.xcresult"
+# Reads `xcresulttool get test-results tests` JSON and prints each failing test with its messages.
+read -r -d '' print_failures <<'PY' || true
+import json
+import sys
+
+
+def location(node):
+    source = node.get("sourceLocation") or {}
+    path, line = source.get("filePath"), source.get("lineNumber")
+    return f"{path}:{line}" if path and line is not None else None
+
+
+def walk(node, path, failures):
+    name = node.get("name", "")
+    if node.get("nodeType") == "Test Case" and node.get("result") == "Failed":
+        messages = []
+        for child in node.get("children", []):
+            if child.get("nodeType") == "Failure Message":
+                where = location(child)
+                messages.append(f"{where}: {child.get('name', '')}" if where else child.get("name", ""))
+        failures.append((node.get("nodeIdentifier") or "/".join(path + [name]), messages))
+    for child in node.get("children", []):
+        walk(child, path + [name] if node.get("nodeType") in ("Test Suite", "Unit test bundle") else path, failures)
+
+
+def main():
+    report = json.load(sys.stdin)
+    failures = []
+    for node in report.get("testNodes", []):
+        walk(node, [], failures)
+    if not failures:
+        print("The result bundle lists no failing tests.")
+        return
+    for test, messages in failures:
+        print(f"✘ {test}")
+        for message in messages or ["(no failure message)"]:
+            for i, line in enumerate(message.splitlines() or [""]):
+                print(("    " if i == 0 else "      ") + line)
+
+
+if __name__ == "__main__":
+    main()
+PY
+rm -rf "$result_bundle"
+
 echo "::group::Test ${packages[*]}"
-timed "Test" xcodebuild test-without-building "${common[@]}" "${only[@]}"
+test_status=0
+timed "Test" xcodebuild test-without-building "${common[@]}" "${only[@]}" \
+  -resultBundlePath "$result_bundle" || test_status=$?
 echo "::endgroup::"
+
+if [ "$test_status" -ne 0 ]; then
+  echo "::group::Failing tests"
+  if [ -d "$result_bundle" ]; then
+    xcrun xcresulttool get test-results tests --path "$result_bundle" --compact \
+      | python3 -I -c "$print_failures" \
+      || echo "Couldn't read the failures from $result_bundle."
+  else
+    echo "No result bundle at $result_bundle."
+  fi
+  echo "::endgroup::"
+  exit "$test_status"
+fi
