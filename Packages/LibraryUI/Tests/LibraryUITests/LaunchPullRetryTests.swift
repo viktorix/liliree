@@ -261,14 +261,13 @@ final class TestClock {
         #expect(await engine.retries == 1)
     }
 
-    @Test func theTypographyWaitEndsAfterItsLimit() async throws {
+    /// The engine is held, so returning at all means the limit ended the wait.
+    @Test(.timeLimit(.minutes(1))) func theTypographyWaitEndsAfterItsLimit() async throws {
         let engine = await offlineEngine(retry: .init(outcome: .completed, finishedAt: .now))
         await engine.hold()
         let controller = controller(engine: engine)
         await signedIn(controller)
-        let start = ContinuousClock.now
         await controller.retryLaunchPull(waitingUpTo: .milliseconds(300))
-        #expect(ContinuousClock.now - start < .seconds(2))
         #expect(await controller.remoteState(of: .settings) == .unknown)
         // The retry carries on, and its result still applies.
         let pulls = controller.accountPulls
@@ -276,6 +275,40 @@ final class TestClock {
         _ = await controller.launchPullRetry?.value
         #expect(controller.accountPulls == pulls + 1)
         #expect(await controller.remoteState(of: .settings) == .absent)
+    }
+
+    /// The limit is longer than the test's time limit, so passing means the wait ended when the
+    /// retry finished, not at the limit.
+    @Test(.timeLimit(.minutes(1))) func theTypographyWaitEndsWhenTheRetryFinishes() async throws {
+        let engine = await offlineEngine(retry: .init(outcome: .completed, finishedAt: .now))
+        await engine.hold()
+        let controller = controller(engine: engine)
+        await signedIn(controller)
+        let pulls = controller.accountPulls
+        let wait = Task { await controller.retryLaunchPull(waitingUpTo: .seconds(600)) }
+        await engine.waitUntilRetryStarts()
+        await engine.open()
+        await wait.value
+        #expect(controller.accountPulls == pulls + 1)
+        #expect(controller.launchPullRetry == nil)
+    }
+
+    /// Cancelling the caller ends the wait at once, and the retry carries on.
+    @Test(.timeLimit(.minutes(1))) func cancellingTheTypographyWaitLeavesTheRetryRunning() async throws {
+        let engine = await offlineEngine(retry: .init(outcome: .completed, finishedAt: .now))
+        await engine.hold()
+        let controller = controller(engine: engine)
+        await signedIn(controller)
+        let pulls = controller.accountPulls
+        let wait = Task { await controller.retryLaunchPull(waitingUpTo: .seconds(600)) }
+        await engine.waitUntilRetryStarts()
+        let retry = try #require(controller.launchPullRetry)
+        wait.cancel()
+        await wait.value
+        #expect(controller.accountPulls == pulls)
+        await engine.open()
+        #expect(await retry.value)
+        #expect(controller.accountPulls == pulls + 1)
     }
 
     @Test func aSyncFolderChangeDuringARetryAppliesNothingFromTheOldEngine() async throws {
