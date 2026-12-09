@@ -125,7 +125,25 @@ import Testing
     @Test func importerMatchesByFileName() async throws {
         let preview = try await MockProgressImporter().preview(folder: "/x", library: SampleBooks.downloaded, localProgress: [:])
         #expect(preview.matches.map(\.book.title) == ["A Small Sample Book"])
+        #expect(preview.matches.first?.imported.serverPath == nil)
         #expect(preview.unmatched.count == 1)
+        #expect(preview.unreadable == 0)
+        #expect(preview.sourceDate == nil)
+    }
+
+    @Test func importerPassesThroughServerPathsAndPreviewMetadata() async throws {
+        let book = try #require(SampleBooks.downloaded.first)
+        let matched = ImportedProgress(fileName: book.fileName, percent: 0.42, serverPath: book.source.path)
+        let unmatched = ImportedProgress(fileName: "Paper Garden.epub", percent: 0.1,
+                                         serverPath: "/Other Books/Paper Garden.epub")
+        let sourceDate = Date(timeIntervalSince1970: 300)
+        let importer = MockProgressImporter(entries: [matched, unmatched], unreadable: 2, sourceDate: sourceDate)
+
+        let preview = try await importer.preview(folder: "/x", library: [book], localProgress: [:])
+        #expect(preview.matches.map(\.imported) == [matched])
+        #expect(preview.unmatched == [unmatched])
+        #expect(preview.unreadable == 2)
+        #expect(preview.sourceDate == sourceDate)
     }
 
     @Test func loginReturnsAccountForServer() async throws {
