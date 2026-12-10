@@ -6,6 +6,10 @@ public struct MoonBackup: Sendable {
     public struct Book: Equatable, Sendable {
         public let path: String
         public var fileName: String { (path as NSString).lastPathComponent }
+        /// The book's path relative to the user's WebDAV root, when recorded by Moon+.
+        public let serverPath: String?
+        /// A position key for a books/tmpbooks row. Note-only records have no key.
+        let positionPath: String?
         /// The observed backup catalog has no verified book size field.
         public let size: Int64?
         public let title: String?
@@ -82,10 +86,10 @@ public enum MoonImport {
     /// Reads a numbered-tag Moon+ backup such as an `.mrpro` export.
     /// The archive and its entries are never extracted to disk.
     public static func openBackup(at url: URL) throws -> MoonBackup {
-        try openBackup(at: url, positionsOnly: false)
+        try openBackup(at: url, includeAnnotations: true)
     }
 
-    static func openBackup(at url: URL, positionsOnly: Bool) throws -> MoonBackup {
+    static func openBackup(at url: URL, includeAnnotations: Bool) throws -> MoonBackup {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let size = try file.seekToEnd()
@@ -112,15 +116,10 @@ public enum MoonImport {
             return payload
         }
 
-        let books: [MoonBackup.Book]
-        if positionsOnly {
-            books = []
-        } else {
-            guard let catalog = try member("/databases/mrbooks.db", limit: backupSizeLimit) else {
-                throw MoonBackupError.missingCatalog
-            }
-            books = try BackupCatalog.read(catalog)
+        guard let catalog = try member("/databases/mrbooks.db", limit: backupSizeLimit) else {
+            throw MoonBackupError.missingCatalog
         }
+        let books = try BackupCatalog.read(catalog, includeAnnotations: includeAnnotations)
         let positions = try member("/shared_prefs/positions10.xml", limit: 16 * 1024 * 1024)
             .map { try BackupPositions.read($0) } ?? []
         return MoonBackup(books: books, savedPositions: positions)

@@ -21,6 +21,7 @@ struct MoonImportTests {
         #expect(backup.books[1].author == "Éva Lumen")
         #expect(backup.books[2].author == nil)
         #expect(backup.books[3].title == "Loose Leaf")
+        #expect(backup.books.allSatisfy { $0.serverPath == nil }) // The old catalog has no downloadUrl column.
         #expect(try Data(contentsOf: url) == original)
     }
 
