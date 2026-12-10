@@ -220,8 +220,8 @@ public struct MoonProgressImporter: ProgressImporter {
             let preferred = inLibrary.isEmpty ? (withServerPath.isEmpty ? entries : withServerPath) : inLibrary
             guard let first = preferred.first else { return nil }
             if preferred.count == 1 { return first }
-            guard entries.allSatisfy({ $0.position == first.position }) else {
-                ambiguous += entries.count
+            guard preferred.allSatisfy({ $0.position == first.position }) else {
+                ambiguous += preferred.count
                 return nil
             }
             if preferred.allSatisfy({ $0.serverPath == first.serverPath }) { return first }
