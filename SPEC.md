@@ -44,6 +44,8 @@ Simple and minimalist, like Apple's own apps. **Apple Books is the reference app
 
 **Where custom UI is allowed:** the reader screen, the cover grid (progress overlay), and the stop marker. Keep these minimal too.
 
+**Where a custom font is allowed:** book text in the reader. Liliree bundles Literata for it (see phase 1, "Typography"). Everything else in the app uses system fonts.
+
 ---
 
 ## 3. Tech stack
@@ -57,6 +59,7 @@ Simple and minimalist, like Apple's own apps. **Apple Books is the reference app
 | Persistence | Local JSON cache on device (`LibraryUI`'s `LibraryDirectory`: library folders, books, paths to downloads and covers). Replaceable later (e.g. SwiftData) without touching other modules. The sync folder stays the source of truth for app state |
 | Credentials | Keychain |
 | Nextcloud | [NextcloudKit](https://github.com/nextcloud/NextcloudKit) for login, WebDAV listing and downloads |
+| Reader font | [Literata](https://github.com/googlefonts/literata) variable font (SIL Open Font License 1.1), bundled in `ReaderUI`. Book text only |
 | Dictionary | System "Look Up" (`UIReferenceLibraryViewController` / text selection menu) |
 | Dependencies | Swift Package Manager only. Keep third-party packages to a minimum |
 | License | AGPLv3 or later, with App Store exception (see section 7) |
@@ -176,8 +179,22 @@ Each phase ends with a build on a real device via TestFlight.
   - **Global default** in Settings. **Per-book override** in the reader controls ("Use default" / "Paged" / "Scroll").
   - The per-book override is stored in `metadata/<bookKey>.json`, so it follows the book across devices. The global default is stored with typography and follows the typography sync toggle.
   - Progress, pages, time left, and the stop marker work the same in both modes.
-- Typography sheet: font (System, New York, plus 1–2 more), text size, line spacing, margins.
 - Theme: light, dark, or match system.
+
+**Typography**
+- **Typography sheet ("Aa"), EPUB only:** text size, font, weight, line spacing, margins. PDFs have fixed layout, so they get theme and reading mode only.
+- **Fonts:** Literata (default), System, New York, Georgia, Iowan. Each name shows in its own typeface in the picker.
+- **Literata:** bundled variable font. Axes: weight (`wght`, 200–900) and optical size (`opsz`, 7–72).
+  - Two files in `ReaderUI` resources, roman and italic (`Literata[opsz,wght].ttf`, `Literata-Italic[opsz,wght].ttf`), with the font's `OFL.txt` next to them.
+  - Declare it to Readium in `EPUBNavigatorViewController.Configuration.fontFamilyDeclarations`: one `CSSFontFamilyDeclaration` with two `CSSFontFace`s (normal and italic), each with weight `.variable(200...900)`.
+  - Register the files with Core Text (`CTFontManagerRegisterFontsForURL`, process scope), so the picker can show the name in Literata.
+- **Weight:** a slider, with a light "A" at the low end and a bold "A" at the high end.
+  - Maps to Readium's `fontWeight` preference. Readium sets the CSS weight to 400 × the value.
+  - Range 0.75–1.5 (weights 300–600), step 0.125 (50 units), default 1.0. Literata's full 200–900 range is too thin or too heavy for body text.
+  - Shown only for fonts with a weight axis: Literata, System and New York. Georgia and Iowan have only regular and bold, so the slider hides for them. The saved weight stays and applies again when the reader switches back.
+  - When iOS Bold Text is on, the applied weight is 0.25 higher, up to 1.75. The saved value doesn't change.
+- **Optical size:** automatic, with no setting. WebKit sets Literata's `opsz` from the rendered text size (`font-optical-sizing: auto`), so letterforms adjust when the reader changes text size: sturdier when small, finer when large. A manual control would conflict with text size. Add one only if device testing shows a need.
+- **Default:** new installs start on Literata. A device that already saved a font keeps it.
 
 **Open from other apps**
 - Register EPUB (`org.idpf.epub-container`) and PDF (`com.adobe.pdf`) as supported document types, so the app appears in the share sheet ("Open in Liliree") and in the Files app's "Open With".
@@ -202,7 +219,9 @@ Each phase ends with a build on a real device via TestFlight.
 - Save progress locally on every page turn. Push to storage on pause, background, and close (debounced).
 - Pull on app launch and on book open.
 - Sync `library.json` and `settings.json` the same way, so library folders and reader settings follow the user.
-- **Typography sync (off by default):** font, size, line spacing, margins, theme, and default reading mode stay per device unless the user turns on Settings → "Sync typography across devices". The toggle itself is per device. When on, the device reads and writes typography in `settings.json`; when off, it ignores those keys.
+- **Typography sync (off by default):** font, size, weight, line spacing, margins, theme, and default reading mode stay per device unless the user turns on Settings → "Sync typography across devices". The toggle itself is per device. When on, the device reads and writes typography in `settings.json`; when off, it ignores those keys.
+  - `settings.json` stores the font as `literata`, `system`, `newYork`, `georgia` or `iowan`, and the weight as `fontWeight` (a number, default 1.0, clamped to the weight range).
+  - Core change first, in its own PR: add `literata` and `fontWeight` to `SyncedReaderSettings`. Both are additive and land before the first TestFlight build, so the schema stays at version 1.
 
 **Device setup (adding a second device)**
 - **iCloud Keychain:** store the app password as a synchronizable Keychain item. A device on the same Apple ID can connect without logging in again.
@@ -242,6 +261,7 @@ Each phase ends with a build on a real device via TestFlight.
 - Highlights and notes, plus import from Moon+ (likely from Moon+ backup files; format to investigate).
 - Generic third-party WebDAV servers.
 - **E2EE folder support:** implement Nextcloud's end-to-end encryption protocol (key setup with recovery phrase, encrypted metadata, folder locking). Our AGPLv3 license can combine with GPLv3 code, so reuse the E2EE implementation from Nextcloud's official iOS app where possible.
+- Possible future: a custom reading font ("Liliree Serif"), modified from Literata. Not committed. The OFL allows changes; the modified font ships under its own name.
 - Possible future: Markdown support. Not committed. Don't build anything for it yet, and don't add structure that only exists to support it.
 - Business model (paid upfront vs. free with a one-time purchase) and App Store submission.
 - Open questions: self-signed certificate support, HTTP on local networks, iPad-specific layout.
@@ -267,10 +287,10 @@ Split by package. Never edit the same package in parallel.
 
 ## 7. License and contributions
 
-- **License:** AGPLv3 or later for Liliree's own code. NextcloudKit stays GPLv3 with its own App Store exception; section 13 of GPLv3 and AGPLv3 allows combining the two. Readium (BSD) is compatible.
+- **License:** AGPLv3 or later for Liliree's own code. NextcloudKit stays GPLv3 with its own App Store exception; section 13 of GPLv3 and AGPLv3 allows combining the two. Readium (BSD) is compatible. Literata (SIL Open Font License 1.1) can be bundled with the app; keep its `OFL.txt` with the font files and don't sell the font on its own.
 - **App Store exception:** in `COPYING.iOS`, using the same wording NextcloudKit uses (adapted to AGPL), covering Liliree's own code.
 - **Contributions:** `CONTRIBUTING.md` states that contributions are accepted under AGPLv3 or later including the App Store exception. Contributors confirm with a DCO sign-off (`git commit -s`). No CLA.
-- **Repo files:** `LICENSE` (AGPLv3 text), `COPYING.iOS` (App Store exception), `CONTRIBUTING.md`, `TRADEMARK.md`, `SECURITY.md`, and a third-party licenses screen in Settings (NextcloudKit, Readium, and their dependencies).
+- **Repo files:** `LICENSE` (AGPLv3 text), `COPYING.iOS` (App Store exception), `CONTRIBUTING.md`, `TRADEMARK.md`, `SECURITY.md`, and a third-party licenses screen in Settings (NextcloudKit, Readium, Literata, and their dependencies).
 - **Trademark:** the license doesn't cover the "Liliree" name or icon. Forks must use a different name and icon (`TRADEMARK.md`).
 - **Paid distribution:** the App Store build is paid. Source stays public.
 
