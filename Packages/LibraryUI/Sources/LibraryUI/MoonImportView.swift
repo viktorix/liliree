@@ -50,6 +50,7 @@ private struct MoonImportScreen: View {
             if let results = model.results {
                 ResultsSections(results: results)
             } else {
+                unreadableSection
                 folderSection
                 statusSection
                 if let preview = model.preview {
@@ -116,7 +117,23 @@ private struct MoonImportScreen: View {
                 }
                 .accessibilityElement(children: .combine)
                 Button(String(localized: "Change…", bundle: .module)) { choosingFolder = true }
-                    .disabled(model.isApplying)
+                    .disabled(model.isApplying || model.isBusy)
+            } footer: {
+                if let line = model.sourceLine {
+                    Text(line)
+                }
+            }
+        }
+    }
+
+    /// Shown first, alongside the sections, so a partial read isn't missed.
+    @ViewBuilder
+    private var unreadableSection: some View {
+        if let notice = model.unreadableNotice {
+            Section {
+                Text(notice)
+                Button(String(localized: "Try Again", bundle: .module)) { model.reload() }
+                    .disabled(model.isBusy)
             }
         }
     }
@@ -140,9 +157,9 @@ private struct MoonImportScreen: View {
 
     @ViewBuilder
     private func previewSections(_ preview: ImportPreview) -> some View {
-        if preview.matches.isEmpty {
+        if let intro = model.intro {
             Section {
-                Text("No books in your library match Moon+ Reader's reading positions.", bundle: .module)
+                Text(Self.text(intro))
             }
         }
         let ready = model.rows(in: .ready)
@@ -167,26 +184,72 @@ private struct MoonImportScreen: View {
         if !needsDownload.isEmpty {
             Section {
                 ForEach(needsDownload) { row($0) }
+                Button {
+                    Task { await model.downloadAll() }
+                } label: {
+                    HStack {
+                        Text("Download All (\(needsDownload.count))", bundle: .module)
+                        Spacer()
+                        if model.isDownloadingAll { ProgressView() }
+                    }
+                }
+                .disabled(model.isBusy || model.isApplying)
             } header: {
                 Text("Download to import", bundle: .module)
             } footer: {
                 Text("Download these books, then import again.", bundle: .module)
             }
         }
-        if !preview.unmatched.isEmpty {
-            Section {
-                DisclosureGroup {
-                    ForEach(preview.unmatched) { entry in
-                        Text(entry.fileName)
-                            .foregroundStyle(.secondary)
-                    }
+        if !model.serverRows.isEmpty {
+            serverSection
+        }
+    }
+
+    private static func text(_ intro: MoonImportModel.Intro) -> String {
+        switch intro {
+        case .chooseBooks:
+            String(localized: "Choose the books to import, then tap Import.", bundle: .module)
+        case .addFolder:
+            String(localized: "Your Moon+ books aren't in your Liliree library yet. Add their folder below.", bundle: .module)
+        case .nothingFound:
+            String(localized: "No Moon+ reading positions match books on your server.", bundle: .module)
+        }
+    }
+
+    /// Books on the server that aren't in the library, and a button per folder to add them.
+    private var serverSection: some View {
+        let folders = model.serverFolders
+        return Section {
+            ForEach(Array(model.serverRows.enumerated()), id: \.offset) { _, entry in
+                VStack(alignment: .leading) {
+                    Text(entry.fileName)
+                    Text("Moon+ \(Self.percent(entry.percent))", bundle: .module)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            ForEach(folders, id: \.self) { folder in
+                Button {
+                    Task { await model.addFolder(folder) }
                 } label: {
-                    LabeledContent {
-                        Text(preview.unmatched.count, format: .number)
-                    } label: {
-                        Text("Not in your library", bundle: .module)
+                    HStack {
+                        Text("Add “\(folder)” to Library", bundle: .module)
+                        Spacer()
+                        if model.addingFolder == folder { ProgressView() }
                     }
                 }
+                .disabled(model.isBusy || model.isApplying)
+            }
+            if let error = model.folderError {
+                Text(error)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("On your server, not in your library", bundle: .module)
+        } footer: {
+            if !folders.isEmpty {
+                Text("Add the folder to import these positions.", bundle: .module)
             }
         }
     }
@@ -205,6 +268,7 @@ private struct MoonImportScreen: View {
                     Text(percents(match))
                         .font(.subheadline)
                         .foregroundStyle(Color.secondary)
+                    downloadStatus(match)
                 }
                 Spacer()
                 if selected && model.section(of: match) != .needsDownload {
@@ -217,6 +281,26 @@ private struct MoonImportScreen: View {
         .disabled(!selectable)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected && selectable ? .isSelected : [])
+    }
+
+    /// Progress or a failure, for a row in Download All.
+    @ViewBuilder
+    private func downloadStatus(_ match: ImportPreview.Match) -> some View {
+        switch model.downloadState(of: match) {
+        case .waiting:
+            Text("Waiting", bundle: .module)
+                .font(.subheadline)
+                .foregroundStyle(Color.secondary)
+        case .downloading:
+            ProgressView(value: model.downloadProgress(of: match) ?? 0)
+                .accessibilityLabel(Text("Downloading", bundle: .module))
+        case let .failed(message):
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(Color.secondary)
+        case nil:
+            EmptyView()
+        }
     }
 
     private func percents(_ match: ImportPreview.Match) -> String {
@@ -278,7 +362,7 @@ private struct ResultsSections: View {
 
 // MARK: - Previews
 
-/// Mock data for previews: the samples plus the mock's invented file names.
+/// Mock data for previews: the samples plus invented file names.
 @MainActor
 private enum MoonImportPreviewData {
     static let epub = SampleBooks.downloaded[0]
@@ -294,7 +378,8 @@ private enum MoonImportPreviewData {
         ImportedProgress(fileName: pdf.fileName, percent: 0.3, updatedAt: .now.addingTimeInterval(-3_600)),
         ImportedProgress(fileName: epub.fileName, percent: 0.42, updatedAt: .now.addingTimeInterval(-86_400)),
         ImportedProgress(fileName: earlierEdition.fileName, percent: 0.6),
-        ImportedProgress(fileName: "Some Book Not In The Library.epub", percent: 0.1),
+        ImportedProgress(fileName: "Some Book Not In The Library.epub", percent: 0.1,
+                         serverPath: "/Apps/Books/Some Book Not In The Library.epub"),
     ]
 
     /// Liliree is at 58% in the sample EPUB, newer than Moon+.
@@ -335,20 +420,114 @@ private struct FailingFirstImporter: ProgressImporter {
     }
 }
 
+#if DEBUG
+/// Import screen states that need a library behind them, for previews and for screenshots in
+/// the simulator (`-LilireeMoonImportDemo server|downloading|nothing`). Invented names only.
+public struct MoonImportDemoView: View {
+    public enum Scenario: String, CaseIterable, Sendable {
+        /// Nothing matched; Moon+'s books are in two server folders that aren't library folders.
+        /// Two positions couldn't be read, and the positions come from a backup.
+        case server
+        /// Download All running: downloading, waiting and failed rows.
+        case downloading
+        /// No position matches a book on the server, and no backup was used.
+        case nothing
+    }
+
+    @State private var model: MoonImportModel
+    private let scenario: Scenario
+
+    public init(_ scenario: Scenario) {
+        self.scenario = scenario
+        _model = State(initialValue: Self.model(scenario))
+    }
+
+    public var body: some View {
+        NavigationStack {
+            MoonImportScreen(model: model, store: .preview)
+        }
+        .task {
+            guard scenario == .downloading else { return }
+            model.start()
+            await model.waitForLoad()
+            await model.downloadAll()
+        }
+    }
+
+    /// A server book in `folder`, not downloaded.
+    private static func serverBook(_ name: String, in folder: String) -> Book {
+        let path = "\(folder)/\(name)"
+        return Book(
+            source: BookSource(provider: .nextcloud, path: path),
+            format: name.hasSuffix(".pdf") ? .pdf : .epub,
+            title: LibraryStore.title(fromFileName: name)
+        )
+    }
+
+    private static func model(_ scenario: Scenario) -> MoonImportModel {
+        let sync = MockProgressSyncService()
+        let folder = "/Apps/Books/.Moon+"
+        switch scenario {
+        case .server:
+            let entries = [
+                ("Sample Novel.epub", 0.42, "/Apps/Books"),
+                ("Another Sample Novel.epub", 0.88, "/Apps/Books"),
+                ("Sample Essays.pdf", 0.15, "/Documents/Reading"),
+            ].map { name, percent, folder in
+                ImportedProgress(fileName: name, percent: percent, serverPath: "\(folder)/\(name)")
+            }
+            let backup = DateComponents(calendar: .current, year: 2026, month: 12, day: 3, hour: 21).date
+            let importer = MockProgressImporter(sourceFolder: folder, entries: entries, unreadable: 2, sourceDate: backup, sync: sync)
+            var library = MoonImportModel.Library.readOnly { [] }
+            library.folders = { ["/Books"] }
+            return MoonImportModel(importer: importer, library: library, sync: sync)
+        case .downloading:
+            let books = ["Sample Novel.epub", "Another Sample Novel.epub", "Sample Essays.pdf", "Sample Stories.epub", "Sample Poems.epub"]
+                .map { serverBook($0, in: "/Apps/Books") }
+            let entries = books.enumerated().map { index, book in
+                ImportedProgress(fileName: book.fileName, percent: [0.42, 0.88, 0.15, 0.6, 0.05][index], serverPath: book.source.path)
+            }
+            let progress = [books[0].id: 0.65, books[1].id: 0.2, books[3].id: 0.05]
+            var library = MoonImportModel.Library.readOnly { books }
+            library.folders = { ["/Apps/Books"] }
+            library.downloadProgress = { progress[$0] }
+            library.download = { book in
+                if book.id == books[2].id { throw LibraryError.downloadFailed(.offline) }
+                try await Task.sleep(for: .seconds(3_600))
+            }
+            let importer = MockProgressImporter(sourceFolder: folder, entries: entries, sourceDate: .now, sync: sync)
+            return MoonImportModel(importer: importer, library: library, sync: sync)
+        case .nothing:
+            let importer = MockProgressImporter(sourceFolder: folder, entries: [], sync: sync)
+            return MoonImportModel(importer: importer, library: .readOnly { [] }, sync: sync)
+        }
+    }
+}
+
+#Preview("On your server") {
+    MoonImportDemoView(.server)
+}
+
+#Preview("Download All") {
+    MoonImportDemoView(.downloading)
+}
+
+#Preview("Nothing at all") {
+    MoonImportDemoView(.nothing)
+}
+#endif
+
 #Preview("Found, all sections") {
     let sync = MoonImportPreviewData.sync()
-    MoonImportPreviewData.view(MockProgressImporter(entries: MoonImportPreviewData.allSections, sync: sync), sync: sync)
+    MoonImportPreviewData.view(
+        MockProgressImporter(entries: MoonImportPreviewData.allSections, sourceDate: .now.addingTimeInterval(-86_400), sync: sync),
+        sync: sync
+    )
 }
 
 #Preview("Not found") {
     let sync = MockProgressSyncService()
     MoonImportPreviewData.view(MockProgressImporter(sourceFolder: nil, sync: sync), sync: sync)
-}
-
-#Preview("Nothing matched") {
-    let sync = MockProgressSyncService()
-    let entries = [ImportedProgress(fileName: "Some Book Not In The Library.epub", percent: 0.1)]
-    MoonImportPreviewData.view(MockProgressImporter(entries: entries, sync: sync), sync: sync)
 }
 
 #Preview("Results, one failure") {
