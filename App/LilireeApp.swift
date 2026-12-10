@@ -72,25 +72,38 @@ struct LilireeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(
-                library: library, accounts: accounts, login: login,
-                readerSettings: readerSettings, sync: sync, typography: typography, relink: relink,
-                network: network, mockCloud: backend.mockCloud,
-                // Built each time the import screen opens, for the account signed in then. The
-                // account's general storage: Moon+'s folder is outside the sync folder.
-                moonImporter: { [backend] account in MoonProgressImporter(cloud: backend.cloud(for: account), sync: sync.service) }
-            )
-                .onChange(of: accounts.account) { _, account in
-                    // Signed in or out: the library and sync talk to the new account (or none).
-                    let newLibrary = Self.makeLibrary(cloud: backend.cloud(for: account))
-                    Self.wire(newLibrary, sync: sync, relink: relink)
-                    library = newLibrary
-                    Task {
-                        await sync.setAccount(account, books: newLibrary.books)
-                        await relink.register(newLibrary.books)
-                    }
-                }
+            #if DEBUG
+            // `-LilireeMoonImportDemo server|downloading|nothing` shows a Moon+ import screen state, for screenshots.
+            if let demo = UserDefaults.standard.string(forKey: "LilireeMoonImportDemo").flatMap({ MoonImportDemoView.Scenario(rawValue: $0) }) {
+                MoonImportDemoView(demo)
+            } else {
+                root
+            }
+            #else
+            root
+            #endif
         }
+    }
+
+    private var root: some View {
+        RootView(
+            library: library, accounts: accounts, login: login,
+            readerSettings: readerSettings, sync: sync, typography: typography, relink: relink,
+            network: network, mockCloud: backend.mockCloud,
+            // Built each time the import screen opens, for the account signed in then. The
+            // account's general storage: Moon+'s folder is outside the sync folder.
+            moonImporter: { [backend] account in MoonProgressImporter(cloud: backend.cloud(for: account), sync: sync.service) }
+        )
+            .onChange(of: accounts.account) { _, account in
+                // Signed in or out: the library and sync talk to the new account (or none).
+                let newLibrary = Self.makeLibrary(cloud: backend.cloud(for: account))
+                Self.wire(newLibrary, sync: sync, relink: relink)
+                library = newLibrary
+                Task {
+                    await sync.setAccount(account, books: newLibrary.books)
+                    await relink.register(newLibrary.books)
+                }
+            }
     }
 
     /// SyncEngine for the signed-in account, or a signed-out engine that keeps saves on this device.
@@ -333,9 +346,13 @@ struct RootView: View {
     ///   `/Books`, and `-LilireeMockLatency 0.3` delays every mock call (seconds), to check
     ///   that the grid stays smooth while covers load.
     /// - With `-LilireeUseMocks YES`: `-LilireeMockMoon YES` adds a Moon+ Reader folder to the mock
-    ///   server (`/Apps/Books/.Moon+`) with positions for both samples (EPUB 42%, PDF page 2) and a
-    ///   book that isn't in the library, and an empty `Backup` folder, for Settings → "Import from
-    ///   Moon+ Reader".
+    ///   server (`/Apps/Books/.Moon+`) with positions for both samples (EPUB 42%, PDF page 2), an empty
+    ///   `Backup` folder, and a cache-only position for "Not In Library.epub", which has no file on the
+    ///   server. The importer leaves positions with no file out of the preview, so the import screen
+    ///   shows only the two samples. For Settings → "Import from Moon+ Reader".
+    /// - `-LilireeMoonImportDemo server|downloading|nothing` shows the Moon+ import screen with invented
+    ///   books instead of the app: books on the server but not in the library, Download All running,
+    ///   or nothing matched (`MoonImportDemoView`).
     private func handleLaunchArguments() async {
         let defaults = UserDefaults.standard
         showingSignIn = defaults.bool(forKey: "LilireeShowSignIn")

@@ -52,6 +52,24 @@ import Testing
         return (model, sync)
     }
 
+    func loaded(entries: [ImportedProgress], library: FakeLibrary) async -> MoonImportModel {
+        await loaded(importer: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync()), library: library)
+    }
+
+    func loaded(importer: any ProgressImporter, library: FakeLibrary) async -> MoonImportModel {
+        let model = MoonImportModel(importer: importer, library: library.operations, sync: sync())
+        model.start()
+        await model.waitForLoad()
+        return model
+    }
+
+    /// The book once downloaded: it has a key.
+    static func withKey(_ book: Book) -> Book {
+        var book = book
+        book.key = BookKey(rawValue: "key-\(book.title)")
+        return book
+    }
+
     func match(_ book: Book, in model: MoonImportModel) -> ImportPreview.Match {
         model.preview!.matches.first { $0.book.id == book.id }!
     }
@@ -294,6 +312,189 @@ import Testing
         #expect(factory.calls == 1)
     }
 
+    // MARK: Server books, folders and downloads
+
+    @Test func serverFoldersDedupeSortAndSkipLibraryFolders() async {
+        let entries = [
+            ImportedProgress(fileName: "B.epub", percent: 0.1, serverPath: "/Zeta/B.epub"),
+            ImportedProgress(fileName: "A.epub", percent: 0.2, serverPath: "/Apps/Books/A.epub"),
+            ImportedProgress(fileName: "C.epub", percent: 0.3, serverPath: "/Apps/Books/C.epub"),
+            ImportedProgress(fileName: "D.epub", percent: 0.4, serverPath: "/Books/Sub/D.epub"),
+            ImportedProgress(fileName: "E.epub", percent: 0.5, serverPath: "/Listed/E.epub"),
+            ImportedProgress(fileName: "F.epub", percent: 0.6, serverPath: "Top.epub"),
+            ImportedProgress(fileName: "G.epub", percent: 0.7),
+        ]
+        let library = FakeLibrary(folders: ["/Books", "/Listed"])
+        let model = await loaded(entries: entries, library: library)
+        #expect(model.serverRows.count == 7)
+        // "/Books/Sub" is inside a library folder and "/Listed" is one.
+        #expect(model.serverFolders == ["/", "/Apps/Books", "/Zeta"])
+    }
+
+    @Test func addingAFolderAddsItAndReloads() async {
+        let library = FakeLibrary(folders: ["/Books"])
+        let entries = [ImportedProgress(fileName: "Remote.epub", percent: 0.5, serverPath: "/Apps/Books/Remote.epub")]
+        let model = await loaded(entries: entries, library: library)
+        #expect(model.intro == .addFolder)
+        #expect(model.serverFolders == ["/Apps/Books"])
+
+        library.onAddFolder = { [remote] in library.books = [remote] }
+        await model.addFolder("/Apps/Books")
+        #expect(library.added == ["/Apps/Books"])
+        #expect(model.addingFolder == nil)
+        #expect(model.folderError == nil)
+        #expect(model.serverRows.isEmpty)
+        #expect(model.serverFolders.isEmpty)
+        #expect(model.rows(in: .needsDownload).map(\.book.id) == [remote.id])
+    }
+
+    @Test func aRefusedFolderSetsTheErrorWithoutReloading() async {
+        let library = FakeLibrary(folders: [])
+        library.refusal = "Choose a folder that isn't your sync folder or inside it."
+        let entries = [ImportedProgress(fileName: "Remote.epub", percent: 0.5, serverPath: "/Sync/Remote.epub")]
+        let importer = FlakyImporter(base: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync()))
+        let model = await loaded(importer: importer, library: library)
+        #expect(importer.previewCount.withLock { $0 } == 1)
+
+        await model.addFolder("/Sync")
+        #expect(model.folderError == "Choose a folder that isn't your sync folder or inside it.")
+        #expect(library.added.isEmpty)
+        #expect(importer.previewCount.withLock { $0 } == 1)
+        #expect(model.addingFolder == nil)
+    }
+
+    /// Three books to download: "Remote" plus two more.
+    var downloadBooks: [Book] {
+        [remote] + ["Second", "Third"].map {
+            Book(source: .init(provider: .nextcloud, path: "/Books/\($0).epub"), format: .epub, title: $0)
+        }
+    }
+
+    @Test func downloadAllReloadsOnceWhenAllFinish() async {
+        let books = downloadBooks
+        let library = FakeLibrary(books: books)
+        library.onDownload = { book in library.books = library.books.map { $0.id == book.id ? Self.withKey($0) : $0 } }
+        let entries = books.map { ImportedProgress(fileName: $0.fileName, percent: 0.5, updatedAt: Self.now) }
+        let importer = FlakyImporter(base: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync()))
+        let model = await loaded(importer: importer, library: library)
+        #expect(model.rows(in: .needsDownload).count == 3)
+        #expect(model.intro == nil)
+
+        await model.downloadAll()
+        #expect(Set(library.downloaded) == Set(books.map(\.id)))
+        #expect(importer.previewCount.withLock { $0 } == 2)
+        #expect(!model.isDownloadingAll)
+        #expect(model.rows(in: .needsDownload).isEmpty)
+        // Downloaded books are ready, and selected.
+        #expect(model.rows(in: .ready).count == 3)
+        #expect(model.selected == Set(books.map(\.id)))
+        #expect(model.downloads.isEmpty)
+    }
+
+    @Test func aFailedDownloadDoesntStopTheOthers() async {
+        let books = downloadBooks
+        let library = FakeLibrary(books: books)
+        library.onDownload = { book in
+            if book.id == books[0].id { throw LibraryError.downloadFailed(.offline) }
+            library.books = library.books.map { $0.id == book.id ? Self.withKey($0) : $0 }
+        }
+        let entries = books.map { ImportedProgress(fileName: $0.fileName, percent: 0.5, updatedAt: Self.now) }
+        let model = await loaded(entries: entries, library: library)
+
+        await model.downloadAll()
+        #expect(Set(library.downloaded) == Set(books.map(\.id)))
+        #expect(model.rows(in: .needsDownload).map(\.book.id) == [books[0].id])
+        #expect(model.downloadState(of: model.rows(in: .needsDownload)[0]) == .failed(LibraryError.downloadFailed(.offline).errorDescription!))
+        #expect(model.rows(in: .ready).count == 2)
+    }
+
+    @Test func downloadAllRunsAFewAtATime() async {
+        let books = (1 ... 7).map {
+            Book(source: .init(provider: .nextcloud, path: "/Books/Book \($0).epub"), format: .epub, title: "Book \($0)")
+        }
+        let library = FakeLibrary(books: books)
+        var running = 0
+        var most = 0
+        library.onDownload = { _ in
+            running += 1
+            most = max(most, running)
+            try await Task.sleep(for: .milliseconds(10))
+            running -= 1
+        }
+        let entries = books.map { ImportedProgress(fileName: $0.fileName, percent: 0.5) }
+        let model = await loaded(entries: entries, library: library)
+        await model.downloadAll()
+        #expect(library.downloaded.count == 7)
+        #expect(most == MoonImportModel.downloadConcurrency)
+    }
+
+    @Test func reloadKeepsTheSelectionOfRowsThatStillExist() async {
+        let added = Book(key: BookKey(rawValue: "dd"), source: .init(provider: .nextcloud, path: "/Books/Added.epub"), format: .epub, title: "Added")
+        let importer = SwitchingImporter(
+            first: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync()),
+            then: MockProgressImporter(
+                sourceFolder: Self.folder,
+                entries: entries + [ImportedProgress(fileName: "Added.epub", percent: 0.2, updatedAt: Self.now)],
+                sync: sync()
+            )
+        )
+        let library = FakeLibrary(books: [fresh, read, older, remote])
+        let model = await loaded(importer: importer, library: library)
+        #expect(model.selected == [fresh.id, older.id])
+        model.toggle(match(fresh, in: model)) // Off
+        model.toggle(match(read, in: model)) // On
+
+        // "Older" leaves the library and "Added" arrives.
+        library.books = [fresh, read, remote, added]
+        importer.switched.withLock { $0 = true }
+        model.reload()
+        await model.waitForLoad()
+        // Fresh stays off, Read stays on, Added gets the default.
+        #expect(model.selected == [read.id, added.id])
+    }
+
+    // MARK: Intro and notices
+
+    @Test func introForEachCase() async {
+        // Selectable rows.
+        #expect(await loaded().0.intro == .chooseBooks)
+        // Only rows to download.
+        let remoteOnly = [ImportedProgress(fileName: "Remote.epub", percent: 0.5)]
+        #expect(await loaded(entries: remoteOnly, library: FakeLibrary(books: [remote])).intro == nil)
+        // No matches, books on the server in a folder that can be added.
+        let onServer = [ImportedProgress(fileName: "X.epub", percent: 0.5, serverPath: "/Apps/Books/X.epub")]
+        #expect(await loaded(entries: onServer, library: FakeLibrary()).intro == .addFolder)
+        // Nothing at all.
+        #expect(await loaded(entries: [], library: FakeLibrary(books: [fresh])).intro == .nothingFound)
+    }
+
+    @Test func unreadableNoticeAndTryAgain() async {
+        let base = MockProgressImporter(sourceFolder: Self.folder, entries: entries, unreadable: 3, sync: sync())
+        let importer = FlakyImporter(base: base)
+        let (model, _) = await loaded(importer: importer)
+        #expect(model.unreadableNotice == "3 Moon+ positions couldn't be read.")
+        // Shown alongside the sections.
+        #expect(!model.rows(in: .ready).isEmpty)
+
+        model.reload()
+        await model.waitForLoad()
+        #expect(importer.previewCount.withLock { $0 } == 2)
+
+        let (none, _) = await loaded()
+        #expect(none.unreadableNotice == nil)
+    }
+
+    @Test func sourceLineNamesTheBackupDateOrSaysNoneWasUsed() async {
+        let date = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 21))!
+        let withBackup = MockProgressImporter(sourceFolder: Self.folder, entries: entries, sourceDate: date, sync: sync())
+        let (backup, _) = await loaded(importer: withBackup)
+        let day = date.formatted(date: .abbreviated, time: .omitted)
+        #expect(backup.sourceLine == "From your Moon+ backup of \(day). For the latest positions, back up in Moon+ first.")
+
+        let (noBackup, _) = await loaded()
+        #expect(noBackup.sourceLine == "Couldn't use a Moon+ backup. Using recent positions only.")
+    }
+
     // MARK: Folder picker
 
     @Test func moonFolderShowsOnlyForTheSourcePicker() async throws {
@@ -336,6 +537,7 @@ private final class FlakyImporter: ProgressImporter {
     let outcomes: @Sendable (ImportSelection) -> ImportApplyResult.Outcome?
     let fails = Mutex(false)
     let applyCount = Mutex(0)
+    let previewCount = Mutex(0)
 
     init(base: MockProgressImporter, delay: Duration = .zero, outcomes: @escaping @Sendable (ImportSelection) -> ImportApplyResult.Outcome? = { _ in nil }) {
         self.base = base
@@ -346,6 +548,7 @@ private final class FlakyImporter: ProgressImporter {
     func locateSourceFolder() async throws -> String? { try await base.locateSourceFolder() }
 
     func preview(folder: String, library: [Book], localProgress: [BookKey: ReadingProgress]) async throws -> ImportPreview {
+        previewCount.withLock { $0 += 1 }
         if delay > .zero { try await Task.sleep(for: delay) }
         if fails.withLock({ $0 }) { throw CloudError.offline }
         return try await base.preview(folder: folder, library: library, localProgress: localProgress)
@@ -363,4 +566,59 @@ private final class FlakyImporter: ProgressImporter {
         }
         return results
     }
+}
+
+/// A library the model can add folders to and download from, recording what it was asked.
+@MainActor
+final class FakeLibrary {
+    var books: [Book]
+    var folders: [String]
+    var refusal: String?
+    var onAddFolder: () -> Void = {}
+    var onDownload: (Book) async throws -> Void = { _ in }
+    private(set) var added: [String] = []
+    private(set) var downloaded: [Book.ID] = []
+
+    init(books: [Book] = [], folders: [String] = []) {
+        self.books = books
+        self.folders = folders
+    }
+
+    var operations: MoonImportModel.Library {
+        MoonImportModel.Library(
+            books: { self.books },
+            folders: { self.folders },
+            canAddFolder: { _ in self.refusal },
+            addFolder: { path in
+                self.added.append(path)
+                self.folders.append(path)
+                self.onAddFolder()
+            },
+            download: { book in
+                self.downloaded.append(book.id)
+                try await self.onDownload(book)
+            },
+            downloadProgress: { _ in nil }
+        )
+    }
+}
+
+/// Previews with one importer, then with another once `switched` is set.
+private final class SwitchingImporter: ProgressImporter {
+    let first: MockProgressImporter
+    let then: MockProgressImporter
+    let switched = Mutex(false)
+
+    init(first: MockProgressImporter, then: MockProgressImporter) {
+        self.first = first
+        self.then = then
+    }
+
+    func locateSourceFolder() async throws -> String? { try await first.locateSourceFolder() }
+
+    func preview(folder: String, library: [Book], localProgress: [BookKey: ReadingProgress]) async throws -> ImportPreview {
+        try await (switched.withLock { $0 } ? then : first).preview(folder: folder, library: library, localProgress: localProgress)
+    }
+
+    func apply(_ selections: [ImportSelection]) async -> [ImportApplyResult] { await first.apply(selections) }
 }
