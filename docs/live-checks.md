@@ -29,6 +29,10 @@ The local macOS suite skips if a variable is missing or CI is detected. Simulato
 runs always skip. The table shows the generated child name and pass/fail results.
 If the server cannot confirm cleanup, check the test parent for that child.
 
+`testRestoreSignIn` uses the supplied app password as an existing credential
+and verifies that the production profile request restores the test account. The
+test uses an in-memory credential store and reports through XCTest.
+
 | Check | Sync safety |
 | --- | --- |
 | First PUT returns an ETag | The next update has a version to compare against. |

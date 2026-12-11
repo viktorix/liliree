@@ -136,7 +136,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Versioned JSON reads request `Accept-Encoding: identity` and return a strong, unmodified `ETag` or `OC-ETag` in that order. Reads return nil when both headers lack a usable tag. Conditional PUTs use NextcloudKit 7.7.0 `uploadAsync` with `NKRequestOptions(customHeader:)` for `If-Match` and `If-None-Match: *`, and return the raw `ETag` or `OC-ETag`.
 - HTTP 412 throws `preconditionFailed` and keeps folder checks cached. Missing parents invalidate checks; `.always` and `.ifAbsent` recreate and retry once, while `.ifMatch` fails without recreation.
 - The opt-in live suite from PR #55 now also checks that a GET ETag works in a conditional PUT and that versioned reads return a strong ETag without a compression suffix, or nil. All 37 CloudClient unit tests passed on macOS and on the iOS simulator. The expanded suite passed against a live Nextcloud server. See [docs/live-checks.md](docs/live-checks.md).
-- Cross-device setup and device verification are pending.
+- CloudClient restores a Nextcloud sign-in with one authenticated profile request when a stored app password is available. HTTP 401 and 403 fall back to Login Flow v2 and preserve the synced Keychain item. All 43 CloudClient unit tests passed on the iOS simulator. The opt-in live restore check and cross-device verification are pending.
 
 ### SyncEngine
 - PR #52 fills the sync appendix test gaps, including partial offline launches, queue behavior, timestamp ties and quarantine. The simulator build and all 125 SyncEngine tests passed.
