@@ -6,10 +6,18 @@ public actor MockCloudLoginService: CloudLoginService {
     public var approvalDelay: Duration
     public var failure: CloudError?
     public private(set) var signedOut: [CloudAccount] = []
+    public private(set) var restoreSignInCalls: [CloudAccount] = []
 
-    public init(approvalDelay: Duration = .zero, failure: CloudError? = nil) {
+    private let restoreSignInResult: Result<CloudAccount?, CloudError>
+
+    public init(
+        approvalDelay: Duration = .zero,
+        failure: CloudError? = nil,
+        restoreSignInResult: Result<CloudAccount?, CloudError> = .success(nil)
+    ) {
         self.approvalDelay = approvalDelay
         self.failure = failure
+        self.restoreSignInResult = restoreSignInResult
     }
 
     public func beginLogin(serverURL: URL) async throws -> LoginFlow {
@@ -30,6 +38,11 @@ public actor MockCloudLoginService: CloudLoginService {
         try Task.checkCancellation()
         if let failure { throw failure }
         return CloudAccount(provider: .nextcloud, serverURL: flow.serverURL, loginName: "reader")
+    }
+
+    public func restoreSignIn(provider: BookSource.Provider, serverURL: URL, loginName: String) async throws -> CloudAccount? {
+        restoreSignInCalls.append(CloudAccount(provider: provider, serverURL: serverURL, loginName: loginName))
+        return try restoreSignInResult.get()
     }
 
     public func signOut(_ account: CloudAccount) async throws {
