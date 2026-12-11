@@ -184,9 +184,16 @@ public protocol CloudLoginService: Sendable {
     func completeLogin(_ flow: LoginFlow) async throws -> CloudAccount
 
     /// Signs in with an app password this device already has for the account, for example one
-    /// iCloud Keychain synced from another device. Checks it against the server first.
-    /// Returns `nil` when there's no stored password or the server rejects it; the caller then
-    /// starts Login Flow v2. Throws `CloudError.offline` when the server can't be reached.
+    /// iCloud Keychain synced from another device, after checking it with the server.
+    ///
+    /// - Builds the account key the same way `completeLogin` does, so it finds the item sign-in saved.
+    /// - Makes at most one network request, and none when there's no stored password.
+    /// - Returns `nil` when there's no stored password or the server rejects it (401 or 403).
+    ///   The caller then starts Login Flow v2.
+    /// - Never deletes or changes the stored item, even when the server rejects it. It's synced,
+    ///   so deleting it would remove it from the user's other devices.
+    /// - Throws `CloudError.offline` when the server can't be reached. Other failures (5xx, TLS)
+    ///   throw too, and don't fall back to Login Flow.
     func restoreSignIn(provider: BookSource.Provider, serverURL: URL, loginName: String) async throws -> CloudAccount?
 
     func signOut(_ account: CloudAccount) async throws
