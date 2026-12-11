@@ -183,6 +183,37 @@ import Testing
         #expect(!model.needsConfirmation)
     }
 
+    @Test func overwriteQuestionIsInflected() async {
+        let (model, _) = await loaded()
+        model.toggle(match(read, in: model))
+        #expect(model.overwriteQuestion == "Replace your Liliree position in 1 book?")
+
+        // Liliree is newer for both "Read" and "Older".
+        let sync = MockProgressSyncService(localProgress: [
+            read.key!: progress(read, 0.58, at: Self.now),
+            older.key!: progress(older, 0.9, at: Self.now.addingTimeInterval(3_600)),
+        ])
+        let (both, _) = self.model(importer: MockProgressImporter(sourceFolder: Self.folder, entries: entries, sync: sync), sync: sync)
+        both.start()
+        await both.waitForLoad()
+        both.toggle(match(read, in: both))
+        both.toggle(match(older, in: both))
+        #expect(both.overwriteCount == 2)
+        #expect(both.overwriteQuestion == "Replace your Liliree position in 2 books?")
+    }
+
+    @Test func noReturnedStringKeepsInflectionMarkup() async {
+        let importer = MockProgressImporter(sourceFolder: Self.folder, entries: entries, unreadable: 1, sync: sync())
+        let (model, _) = await loaded(importer: importer)
+        model.toggle(match(read, in: model))
+        let strings = [model.overwriteQuestion, model.unreadableNotice, model.sourceLine].compactMap { $0 }
+        #expect(strings.count == 3)
+        for string in strings {
+            #expect(!string.contains("^["))
+            #expect(!string.contains("inflect"))
+        }
+    }
+
     // MARK: Import
 
     @Test func applyWritesSelectedRowsAndKeepsNewerLocal() async throws {

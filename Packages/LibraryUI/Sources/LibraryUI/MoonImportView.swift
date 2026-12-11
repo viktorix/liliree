@@ -77,7 +77,7 @@ private struct MoonImportScreen: View {
             FolderPicker(store: store, purpose: .sourceFolder { model.choose(folder: $0) }, isPresented: $choosingFolder)
         }
         .confirmationDialog(
-            Text("Replace your Liliree position in ^[\(model.overwriteCount) books](inflect: true)?", bundle: .module),
+            Text(model.overwriteQuestion),
             isPresented: $confirmingOverwrite,
             titleVisibility: .visible
         ) {

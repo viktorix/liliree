@@ -441,6 +441,13 @@ public final class MoonImportModel {
 
     public var needsConfirmation: Bool { overwriteCount > 0 }
 
+    /// "Replace your Liliree position in N books?", the title of the confirmation Import asks.
+    public var overwriteQuestion: String {
+        // Inflection is applied only when the text is made as an attributed string.
+        let text = AttributedString(localized: "Replace your Liliree position in ^[\(overwriteCount) books](inflect: true)?", bundle: .module)
+        return String(text.characters)
+    }
+
     /// One selection per selected row. Only "Already read in Liliree" rows may overwrite.
     public var selections: [ImportSelection] {
         guard let preview else { return [] }
