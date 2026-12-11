@@ -35,5 +35,7 @@ If the server cannot confirm cleanup, check the test parent for that child.
 | Stale `If-Match` fails with `preconditionFailed` | An intervening write survives. |
 | Existing-file `If-None-Match: *` fails with `preconditionFailed` | Creating a file cannot replace a competing creation. |
 | Current `If-Match` succeeds with a new ETag | An update can proceed when its version is current. |
+| The ETag from `readVersionedFile` succeeds in a conditional PUT | The version read by sync can protect the next update. |
+| The ETag from `readVersionedFile` is strong and has no compression suffix, or is nil | A weak or compression-specific version cannot be used for `If-Match`. |
 | Conditional update with a missing parent yields `preconditionFailed` | The engine can re-read and decide after the folder disappears. |
 | Missing file read yields `notFound` | The engine can distinguish absence from an unavailable server. |

@@ -19,7 +19,7 @@ public actor CloudClient: CloudFileService {
 
     /// Overrides sync-file transfers and folder creation in tests.
     struct SyncFileTransport: Sendable {
-        var read: @Sendable (DAVPath) async throws -> SyncFileResponse
+        var read: @Sendable (DAVPath, NKRequestOptions) async throws -> SyncFileResponse
         var write: @Sendable (Data, DAVPath, NKRequestOptions) async throws -> SyncFileResponse
         var createFolder: @Sendable (DAVPath) async throws -> Void
     }
@@ -89,7 +89,8 @@ public actor CloudClient: CloudFileService {
         _ path: DAVPath,
         root: DAVRoot,
         to destination: URL,
-        progress: (@Sendable (Double) -> Void)?
+        progress: (@Sendable (Double) -> Void)?,
+        options: NKRequestOptions = NKRequestOptions()
     ) async throws -> HTTPURLResponse? {
         let manager = FileManager.default
         let parent = destination.deletingLastPathComponent()
@@ -104,6 +105,7 @@ public actor CloudClient: CloudFileService {
                 serverUrlFileName: root.sdkURL(path),
                 fileNameLocalPath: file.path,
                 account: sessionID,
+                options: options,
                 taskHandler: task,
                 progressHandler: { update in
                     let fraction = update.fractionCompleted
@@ -133,21 +135,37 @@ public actor CloudClient: CloudFileService {
             try await requireFolder(at: folder, root: root)
         }
         do {
+            // A compressed representation can have an ETag that does not match the file.
+            let options = NKRequestOptions(customHeader: ["Accept-Encoding": "identity"])
             if let syncFileTransport {
-                let result = try await syncFileTransport.read(path)
+                let result = try await syncFileTransport.read(path, options)
                 try NextcloudSupport.check(result.error, path: path.value)
-                return VersionedData(data: result.data, etag: result.response?.value(forHTTPHeaderField: "ETag"))
+                return VersionedData(data: result.data, etag: Self.syncFileETag(from: result.response))
             }
             let folder = try makeTemporaryDirectory()
             defer { try? FileManager.default.removeItem(at: folder) }
             let file = folder.appending(path: "download")
-            let response = try await download(path, root: root, to: file, progress: nil)
-            return VersionedData(data: try Data(contentsOf: file), etag: response?.value(forHTTPHeaderField: "ETag"))
+            let response = try await download(path, root: root, to: file, progress: nil, options: options)
+            return VersionedData(data: try Data(contentsOf: file), etag: Self.syncFileETag(from: response))
         } catch CloudError.endToEndEncrypted(let folder) {
             // An explicit encryption error can identify an ancestor even during a file transfer.
             if folders.contains(where: { $0.value == folder }) { clearFolderCache() }
             throw CloudError.endToEndEncrypted(path: folder)
         }
+    }
+
+    private static func syncFileETag(from response: HTTPURLResponse?) -> String? {
+        guard let response else { return nil }
+        for header in ["ETag", "OC-ETag"] {
+            guard let tag = response.value(forHTTPHeaderField: header),
+                  tag.utf8.count >= 2, tag.utf8.first == 0x22, tag.utf8.last == 0x22,
+                  !tag.hasSuffix("-gzip\""), !tag.hasSuffix("-br\"") else { continue }
+            // The quoted opaque tag permits visible ASCII except quotes, and bytes above ASCII.
+            if tag.utf8.dropFirst().dropLast().allSatisfy({ $0 == 0x21 || (0x23...0x7E).contains($0) || $0 >= 0x80 }) {
+                return tag
+            }
+        }
+        return nil
     }
 
     public func writeFile(_ data: Data, to path: String) async throws {
