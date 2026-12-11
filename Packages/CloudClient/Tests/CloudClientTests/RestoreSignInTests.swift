@@ -68,6 +68,37 @@ struct RestoreSignInTests {
         #expect(await profile.accounts == [account])
     }
 
+    @Test func certificateFailureThrowsAndKeepsTheCredential() async throws {
+        credentials.save(credential, for: account)
+        let certificateError = URLError(.serverCertificateUntrusted)
+        let profile = ProfileSession(statusCode: nil, error: NKError(nsError: certificateError as NSError))
+        let login = NextcloudLoginService(credentials: credentials, profile: { account, credential in
+            await profile.request(account, credential)
+        })
+
+        await #expect(throws: CloudError.server(statusCode: certificateError.errorCode)) {
+            try await restore(using: login)
+        }
+        #expect(await profile.accounts == [account])
+        #expect(credentials.load(account)?.userID == credential.userID)
+        #expect(credentials.load(account)?.appPassword == credential.appPassword)
+    }
+
+    @Test func successfulResponseWithoutUserIDThrowsAndKeepsTheCredential() async throws {
+        credentials.save(credential, for: account)
+        let profile = ProfileSession(userID: nil)
+        let login = NextcloudLoginService(credentials: credentials, profile: { account, credential in
+            await profile.request(account, credential)
+        })
+
+        await #expect(throws: CloudError.server(statusCode: 200)) {
+            try await restore(using: login)
+        }
+        #expect(await profile.accounts == [account])
+        #expect(credentials.load(account)?.userID == credential.userID)
+        #expect(credentials.load(account)?.appPassword == credential.appPassword)
+    }
+
     @Test func restoreFindsTheAccountSavedByLoginFlow() async throws {
         let server = try #require(URL(string: "https://CLOUD.Example/nextcloud/"))
         let flow = LoginFlow(serverURL: server, loginURL: server, pollEndpoint: server, pollToken: "test-token")
@@ -92,12 +123,14 @@ struct RestoreSignInTests {
 }
 
 private actor ProfileSession {
+    private let userID: String?
     private let statusCode: Int?
     private let error: NKError
     private(set) var accounts: [CloudAccount] = []
     private(set) var userIDs: [String] = []
 
-    init(statusCode: Int? = 200, error: NKError = .success) {
+    init(userID: String? = "reader", statusCode: Int? = 200, error: NKError = .success) {
+        self.userID = userID
         self.statusCode = statusCode
         self.error = error
     }
@@ -105,6 +138,6 @@ private actor ProfileSession {
     func request(_ account: CloudAccount, _ credential: NextcloudCredential) -> NextcloudLoginService.ProfileResponse {
         accounts.append(account)
         userIDs.append(credential.userID)
-        return (error.errorCode == 0 ? "reader" : nil, statusCode, error)
+        return (error.errorCode == 0 ? userID : nil, statusCode, error)
     }
 }
