@@ -208,6 +208,24 @@ struct MoonProgressImporterTests {
         #expect(preview.matches.first?.imported.serverPath == "/Two/Fork.epub")
     }
 
+    @Test func onlyPreferredRowsDetermineWhetherPositionsAreAmbiguous() async throws {
+        let cloud = RecordingCloud()
+        let backup = try Data(contentsOf: fixture("preferred-positions", "mrpro"))
+        await cloud.mock.addFile(root + "/Backup/latest.mrpro", data: backup, modifiedAt: backupDate)
+        let agreed = book("Lantern.epub", .epub)
+        let disputed = book("Compass.epub", .epub)
+        let importer = MoonProgressImporter(cloud: cloud, sync: MockProgressSyncService())
+
+        let preview = try await importer.preview(folder: root, library: [agreed, disputed], localProgress: [:])
+        #expect(preview.matches.map(\.id) == [agreed.id])
+        #expect(preview.matches.map(\.imported.percent) == [0.37])
+        #expect(preview.matches.map(\.imported.serverPath) == [agreed.source.path])
+        #expect(preview.unmatched.isEmpty)
+
+        let sources = try await importer.readPositions(in: root, libraryPaths: [agreed.source.path, disputed.source.path])
+        #expect(sources.skipped == 2)
+    }
+
     @Test func cacheSelectsTheServerRowForASharedName() async throws {
         let cloud = RecordingCloud()
         try await backup("latest.mrpro", to: cloud, at: backupDate)

@@ -22,6 +22,10 @@ All paths, books, annotations and positions were written from scratch.
   missing files. `overlay.po` supplies a newer cache position for the atlas
   entry when the mock gives it a modification date after the backup date.
   Both fixtures are AGPL-3.0-or-later with the repository's iOS exception.
+- `preferred-positions.mrpro` has two invented book names. Each has two rows
+  for the same WebDAV path and one phone-only row with a different position.
+  The WebDAV rows agree for Lantern and disagree for Compass. The fixture is
+  AGPL-3.0-or-later with the repository's iOS exception.
 - `Wonderland.epub` contains two short excerpts adapted from Lewis Carroll's
   *Alice's Adventures in Wonderland*, public domain in the United States.
   The fixture adds a minimal EPUB container, an encoded resource name and
