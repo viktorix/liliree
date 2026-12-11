@@ -174,7 +174,7 @@ extension CloudFileService {
     }
 }
 
-/// Nextcloud Login Flow v2. Implemented by `CloudClient`.
+/// Storage account sign-in and sign-out. Implemented by `CloudClient`.
 public protocol CloudLoginService: Sendable {
     /// Starts a login. Open `LoginFlow.loginURL` in `ASWebAuthenticationSession`.
     func beginLogin(serverURL: URL) async throws -> LoginFlow
@@ -183,7 +183,19 @@ public protocol CloudLoginService: Sendable {
     /// Keychain and returns the account. Throws `CancellationError` if the task is cancelled.
     func completeLogin(_ flow: LoginFlow) async throws -> CloudAccount
 
+    /// Signs in with an app password this device already has for the account, for example one
+    /// iCloud Keychain synced from another device. Checks it against the server first.
+    /// Returns `nil` when there's no stored password or the server rejects it; the caller then
+    /// starts Login Flow v2. Throws `CloudError.offline` when the server can't be reached.
+    func restoreSignIn(provider: BookSource.Provider, serverURL: URL, loginName: String) async throws -> CloudAccount?
+
     func signOut(_ account: CloudAccount) async throws
+}
+
+extension CloudLoginService {
+    public func restoreSignIn(provider: BookSource.Provider, serverURL: URL, loginName: String) async throws -> CloudAccount? {
+        nil
+    }
 }
 
 public struct LoginFlow: Hashable, Sendable {
