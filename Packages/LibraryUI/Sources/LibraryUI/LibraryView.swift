@@ -8,6 +8,8 @@ public struct LibraryView: View {
     private let store: LibraryStore
     private let onOpen: (Book) -> Void
     private let signIn: (() -> Void)?
+    private let scanSetupCode: (() -> Void)?
+    private let isRestoringLibrary: Bool
 
     @State private var searchText = ""
     @State private var choosingFolder = false
@@ -17,9 +19,17 @@ public struct LibraryView: View {
 
     /// `onOpen` receives the book once it's downloaded and ready to read.
     /// Pass `signIn` while signed out: the empty library then offers to sign in.
-    public init(store: LibraryStore, signIn: (() -> Void)? = nil, onOpen: @escaping (Book) -> Void) {
+    public init(
+        store: LibraryStore,
+        signIn: (() -> Void)? = nil,
+        scanSetupCode: (() -> Void)? = nil,
+        isRestoringLibrary: Bool = false,
+        onOpen: @escaping (Book) -> Void
+    ) {
         self.store = store
         self.signIn = signIn
+        self.scanSetupCode = scanSetupCode
+        self.isRestoringLibrary = isRestoringLibrary
         self.onOpen = onOpen
     }
 
@@ -135,7 +145,13 @@ public struct LibraryView: View {
                 } actions: {
                     Button(String(localized: "Sign In", bundle: .module), action: signIn)
                         .buttonStyle(.borderedProminent)
+                    if let scanSetupCode {
+                        Button(String(localized: "Scan Setup Code", bundle: .module), action: scanSetupCode)
+                            .buttonStyle(.bordered)
+                    }
                 }
+            } else if isRestoringLibrary || store.isRefreshing {
+                ProgressView()
             } else if store.folders.isEmpty {
                 ContentUnavailableView {
                     Label(String(localized: "No Books", bundle: .module), systemImage: "books.vertical")
@@ -145,8 +161,6 @@ public struct LibraryView: View {
                     Button(String(localized: "Choose Folder", bundle: .module)) { choosingFolder = true }
                         .buttonStyle(.borderedProminent)
                 }
-            } else if store.isRefreshing {
-                ProgressView()
             } else {
                 ContentUnavailableView(
                     String(localized: "No Books", bundle: .module),

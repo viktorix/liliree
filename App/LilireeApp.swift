@@ -100,6 +100,7 @@ struct LilireeApp: App {
                 Self.wire(newLibrary, sync: sync, relink: relink)
                 library = newLibrary
                 Task {
+                    guard accounts.account == account else { return }
                     await sync.setAccount(account, books: newLibrary.books)
                     await relink.register(newLibrary.books)
                 }
@@ -170,8 +171,14 @@ enum Backend: Sendable {
 
     var login: any CloudLoginService {
         switch self {
-        case .nextcloud: NextcloudLoginService()
-        case .mock: MockCloudLoginService(approvalDelay: .seconds(3))
+        case .nextcloud: return NextcloudLoginService()
+        case .mock:
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "LilireeMockRestore") {
+                return DeviceSetupMockLogin()
+            }
+            #endif
+            return MockCloudLoginService(approvalDelay: .seconds(3))
         }
     }
 
@@ -193,6 +200,29 @@ enum Backend: Sendable {
         }
     }
 }
+
+#if DEBUG
+private struct DeviceSetupMockLogin: CloudLoginService {
+    static let account = CloudAccount(
+        provider: .nextcloud, serverURL: URL(string: "https://cloud.example")!, loginName: "reader"
+    )
+
+    private let mock = MockCloudLoginService(
+        approvalDelay: .seconds(3), restoreSignInResult: .success(account)
+    )
+    private let restoreDelay = UserDefaults.standard.double(forKey: "LilireeMockRestoreDelay")
+
+    func restoreSignIn(provider: BookSource.Provider, serverURL: URL, loginName: String) async throws -> CloudAccount? {
+        guard CloudAccount(provider: provider, serverURL: serverURL, loginName: loginName) == Self.account else { return nil }
+        if restoreDelay > 0 { try await Task.sleep(for: .seconds(restoreDelay)) }
+        return try await mock.restoreSignIn(provider: provider, serverURL: serverURL, loginName: loginName)
+    }
+
+    func beginLogin(serverURL: URL) async throws -> LoginFlow { try await mock.beginLogin(serverURL: serverURL) }
+    func completeLogin(_ flow: LoginFlow) async throws -> CloudAccount { try await mock.completeLogin(flow) }
+    func signOut(_ account: CloudAccount) async throws { try await mock.signOut(account) }
+}
+#endif
 
 /// Storage while signed out. There are no library folders then, so this is rarely called.
 struct SignedOutFileService: CloudFileService {
@@ -218,24 +248,20 @@ struct RootView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [Book] = []
-    @State private var showingSettings = false
-    @State private var showingSignIn = false
+    private indirect enum Sheet {
+        case settings
+        case signIn(SignInModel)
+        case scanner(returnTo: Sheet?)
+        case setup(URL, DeviceSetupModel)
+    }
+
+    @State private var sheet: Sheet?
+    @State private var queuedSetupURL: URL?
+    @State private var restoredLibrary: ObjectIdentifier?
     @State private var importError: String?
 
     var body: some View {
-        NavigationStack(path: $path) {
-            LibraryView(store: library, signIn: accounts.account == nil ? { showingSignIn = true } : nil) { book in
-                openBook(book)
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Settings", systemImage: "gearshape") { showingSettings = true }
-                }
-            }
-            .navigationDestination(for: Book.self) { book in
-                ReaderView(book: book, settings: readerSettings, sync: sync.service) { await sync.waitForDevice() }
-            }
-        }
+        libraryNavigation
         .task {
             // The network coming back retries a launch pull that didn't complete.
             network.start()
@@ -248,12 +274,21 @@ struct RootView: View {
             // for re-linking, and new keys that couldn't be settled before the pull.
             Task {
                 await sync.applyLibraryFolders(to: library)
+                restoredLibrary = ObjectIdentifier(library)
                 await typography.applyAfterLaunch()
                 await relink.register(library.books)
                 await relink.recheckPending(in: library.books)
             }
         }
-        .sheet(item: Binding(get: { relink.question }, set: { if $0 == nil { relink.dismiss() } })) { question in
+        .sheet(
+            item: Binding(get: { relink.question }, set: { if $0 == nil { relink.dismiss() } }),
+            onDismiss: {
+                if let url = queuedSetupURL {
+                    queuedSetupURL = nil
+                    beginDeviceSetup(url)
+                }
+            }
+        ) { question in
             RelinkQuestionView(question: question, message: relink.message, isWorking: relink.isAnswering) { candidate in
                 Task { if let book = await relink.answer(candidate) { path = [book] } }
             } retry: {
@@ -282,14 +317,11 @@ struct RootView: View {
             // Closing a book uploads its position.
             if new.isEmpty, !old.isEmpty { sync.flushInBackground() }
         }
-        .sheet(isPresented: $showingSettings) {
-            SettingsView(
-                library: library, accounts: accounts, login: login, readerSettings: readerSettings,
-                sync: sync, typography: typography, moonImporter: moonImporter
-            )
+        .sheet(isPresented: Binding(get: { sheet != nil }, set: { if !$0 { sheet = nil } })) {
+            sheetContent
         }
-        .sheet(isPresented: $showingSignIn) {
-            SignInView(login: login) { accounts.signedIn($0) }
+        .onChange(of: accounts.account) { previous, current in
+            if previous != nil, current == nil { path = [] }
         }
         .onOpenURL(perform: open)
         .alert(
@@ -306,6 +338,64 @@ struct RootView: View {
         #endif
     }
 
+    private var libraryNavigation: some View {
+        var signIn: (() -> Void)?
+        var scan: (() -> Void)?
+        if accounts.account == nil {
+            signIn = { showSignIn() }
+            scan = { showScanner() }
+        }
+        return NavigationStack(path: $path) {
+            LibraryView(
+                store: library, signIn: signIn, scanSetupCode: scan,
+                isRestoringLibrary: accounts.account != nil && restoredLibrary != ObjectIdentifier(library)
+                    && sync.unavailableReason == nil,
+                onOpen: openBook
+            )
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Settings", systemImage: "gearshape") { sheet = .settings }
+                    }
+                }
+                .navigationDestination(for: Book.self) { book in
+                    ReaderView(book: book, settings: readerSettings, sync: sync.service) { await sync.waitForDevice() }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var sheetContent: some View {
+        switch sheet {
+        case .settings:
+            SettingsView(
+                library: library, accounts: accounts, readerSettings: readerSettings,
+                sync: sync, typography: typography, moonImporter: moonImporter,
+                showSignIn: showSignIn,
+                signOut: { Task { await accounts.signOut(using: login, sync: sync, library: library) } }
+            )
+        case let .signIn(model):
+            SignInView(model: model, onScanSetupCode: showScanner) {
+                accounts.signedIn($0)
+            }
+        case let .scanner(previous):
+            DeviceSetupScanner(onCode: beginDeviceSetup) {
+                if let previous { sheet = previous } else { showSignIn() }
+            } onCancel: {
+                sheet = previous
+            }
+            .interactiveDismissDisabled(previous != nil)
+        case let .setup(url, model):
+            DeviceSetupView(url: url, library: library, model: model, onScanSetupCode: showScanner)
+                .id(ObjectIdentifier(model))
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private func showScanner() {
+        sheet = .scanner(returnTo: sheet)
+    }
+
     /// Opens a book, first asking about re-linking if its file changed. The reader doesn't open
     /// (or save a position) until that's answered.
     private func openBook(_ book: Book) {
@@ -314,14 +404,32 @@ struct RootView: View {
         }
     }
 
+    private func showSignIn() {
+        sheet = .signIn(SignInModel(login: login))
+    }
+
+    private func beginDeviceSetup(_ url: URL) {
+        if case .setup = sheet { return }
+        if relink.question != nil {
+            queuedSetupURL = url
+            relink.dismiss()
+        } else {
+            sheet = .setup(url, DeviceSetupModel(login: login, accounts: accounts, sync: sync))
+        }
+    }
+
     /// A file shared to the app ("Open in Liliree", Files "Open With") is copied into the
     /// library under "On This Device" and opened.
     private func open(_ url: URL) {
+        if url.scheme?.lowercased() == "liliree" {
+            beginDeviceSetup(url)
+            return
+        }
         guard url.isFileURL else { return }
         Task {
             do {
                 let book = try await library.importFile(at: url)
-                showingSettings = false
+                if case .settings = sheet { sheet = nil }
                 openBook(book)
             } catch {
                 importError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -355,10 +463,15 @@ struct RootView: View {
     ///   or nothing matched (`MoonImportDemoView`).
     private func handleLaunchArguments() async {
         let defaults = UserDefaults.standard
-        showingSignIn = defaults.bool(forKey: "LilireeShowSignIn")
-        showingSettings = defaults.bool(forKey: "LilireeShowSettings")
+        if sheet == nil {
+            if defaults.bool(forKey: "LilireeShowSettings") {
+                sheet = .settings
+            } else if defaults.bool(forKey: "LilireeShowSignIn") {
+                showSignIn()
+            }
+        }
         if mockCloud != nil, defaults.bool(forKey: "LilireeMockSignedIn"), accounts.account == nil {
-            accounts.signedIn(CloudAccount(provider: .nextcloud, serverURL: URL(string: "https://cloud.example.com")!, loginName: "mock"))
+            accounts.signedIn(DeviceSetupMockLogin.account)
         }
         if mockCloud != nil, defaults.bool(forKey: "LilireeMockRelink") {
             let earlier: [(String, String?, String, Double)] = [
@@ -419,14 +532,14 @@ struct RootView: View {
 struct SettingsView: View {
     let library: LibraryStore
     let accounts: AccountStore
-    let login: any CloudLoginService
     @Bindable var readerSettings: ReaderSettings
     let sync: SyncController
     let typography: TypographySync
     /// The account's Moon+ importer, made when the import screen opens.
     let moonImporter: (CloudAccount) -> any ProgressImporter
     @Environment(\.dismiss) private var dismiss
-    @State private var showingSignIn = false
+    let showSignIn: () -> Void
+    let signOut: () -> Void
     @State private var confirmingSignOut = false
 
     var body: some View {
@@ -436,9 +549,12 @@ struct SettingsView: View {
                     if let account = accounts.account {
                         LabeledContent("Server", value: account.serverURL.host() ?? account.serverURL.absoluteString)
                         LabeledContent("User", value: account.loginName)
+                        NavigationLink("Set Up Another Device") {
+                            DeviceSetupCodeView(account: account, configuration: sync.savedConfiguration(for: account))
+                        }
                         Button("Sign Out", role: .destructive) { confirmingSignOut = true }
                     } else {
-                        Button("Sign In…") { showingSignIn = true }
+                        Button("Sign In…", action: showSignIn)
                     }
                 } header: {
                     Text("Account")
@@ -476,9 +592,6 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
-            .sheet(isPresented: $showingSignIn) {
-                SignInView(login: login) { accounts.signedIn($0) }
-            }
             .confirmationDialog("Sign Out?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
                 Button("Sign Out", role: .destructive, action: signOut)
             } message: {
@@ -489,19 +602,6 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
-        }
-    }
-
-    /// Removes the app password from the Keychain and the server's books from this device.
-    /// Sync uploads what's pending first, while the password still works.
-    private func signOut() {
-        guard let account = accounts.account else { return }
-        library.removeServerLibrary()
-        accounts.signedOut()
-        let books = library.books
-        Task {
-            await sync.setAccount(nil, books: books)
-            try? await login.signOut(account)
         }
     }
 }

@@ -28,6 +28,15 @@ public final class AccountStore {
         }
     }
 
+    /// Leaves local books in place and lets sync flush before removing the app password.
+    public func signOut(using login: any CloudLoginService, sync: SyncController, library: LibraryStore) async {
+        guard let account else { return }
+        library.removeServerLibrary()
+        signedOut()
+        await sync.setAccount(nil, books: library.books)
+        try? await login.signOut(account)
+    }
+
     public func signedOut() {
         account = nil
         try? FileManager.default.removeItem(at: file)

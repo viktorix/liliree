@@ -26,6 +26,7 @@ public final class SignInModel {
     public private(set) var phase: Phase = .idle
     /// A plain-language problem from the last attempt.
     public private(set) var errorMessage: String?
+    private(set) var startsAutomatically = false
 
     @ObservationIgnored private let login: any CloudLoginService
     @ObservationIgnored private let browser: Browser
@@ -39,6 +40,11 @@ public final class SignInModel {
         self.closeGrace = closeGrace
     }
 
+    func prefillForAutomaticSignIn(_ url: URL) {
+        serverAddress = url.absoluteString
+        startsAutomatically = true
+    }
+
     public var canSignIn: Bool {
         phase == .idle && !serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -46,6 +52,12 @@ public final class SignInModel {
     /// Runs the whole login. Returns the account, or `nil` if the user cancelled or it failed
     /// (then `errorMessage` says why).
     public func signIn() async -> CloudAccount? {
+        await signIn(automatically: false)
+    }
+
+    func signIn(automatically: Bool) async -> CloudAccount? {
+        guard phase == .idle, !automatically || startsAutomatically else { return nil }
+        startsAutomatically = false
         errorMessage = nil
         guard let url = Self.serverURL(from: serverAddress) else {
             errorMessage = CloudError.invalidServerURL.errorDescription
@@ -139,13 +151,22 @@ public struct SignInView: View {
     @Environment(\.dismiss) private var dismiss
     private let onSignIn: (CloudAccount) -> Void
 
+    private let onScanSetupCode: (() -> Void)?
+    private let dismissOnSignIn: Bool
+
     public init(login: any CloudLoginService, onSignIn: @escaping (CloudAccount) -> Void) {
-        _model = State(initialValue: SignInModel(login: login))
-        self.onSignIn = onSignIn
+        self.init(model: SignInModel(login: login), onSignIn: onSignIn)
     }
 
-    init(model: SignInModel, onSignIn: @escaping (CloudAccount) -> Void) {
+    public init(
+        model: SignInModel,
+        onScanSetupCode: (() -> Void)? = nil,
+        dismissOnSignIn: Bool = true,
+        onSignIn: @escaping (CloudAccount) -> Void
+    ) {
         _model = State(initialValue: model)
+        self.onScanSetupCode = onScanSetupCode
+        self.dismissOnSignIn = dismissOnSignIn
         self.onSignIn = onSignIn
     }
 
@@ -164,7 +185,7 @@ public struct SignInView: View {
                     .autocorrectionDisabled()
                     .submitLabel(.go)
                     .focused($addressFocused)
-                    .onSubmit(start)
+                    .onSubmit { start() }
                     .disabled(model.phase != .idle)
                     .accessibilityIdentifier("signIn.serverAddress")
                 } header: {
@@ -175,6 +196,12 @@ public struct SignInView: View {
                             .foregroundStyle(.red)
                     } else {
                         Text("You'll sign in on your server's own page. Liliree never sees your password.", bundle: .module)
+                    }
+                }
+
+                if let onScanSetupCode, model.phase == .idle {
+                    Section {
+                        Button(String(localized: "Scan Setup Code", bundle: .module), action: onScanSetupCode)
                     }
                 }
 
@@ -199,7 +226,7 @@ public struct SignInView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if model.phase == .idle {
-                        Button(String(localized: "Next", bundle: .module), action: start)
+                        Button(String(localized: "Next", bundle: .module)) { start() }
                             .disabled(!model.canSignIn)
                     } else {
                         ProgressView()
@@ -207,17 +234,24 @@ public struct SignInView: View {
                 }
             }
             .interactiveDismissDisabled(model.phase != .idle)
-            .onAppear { addressFocused = true }
+            .onAppear {
+                if model.startsAutomatically {
+                    start(automatically: true)
+                } else {
+                    addressFocused = true
+                }
+            }
             .onDisappear { attempt?.cancel() }
         }
     }
 
-    private func start() {
-        guard model.canSignIn else { return }
+    private func start(automatically: Bool = false) {
+        guard model.canSignIn, attempt == nil else { return }
         attempt = Task {
-            guard let account = await model.signIn() else { return }
+            defer { attempt = nil }
+            guard let account = await model.signIn(automatically: automatically), !Task.isCancelled else { return }
             onSignIn(account)
-            dismiss()
+            if dismissOnSignIn { dismiss() }
         }
     }
 }
@@ -241,7 +275,7 @@ public final class WebLoginSession: NSObject, ASWebAuthenticationPresentationCon
                 self.continuation = continuation
                 // The callback scheme is never called: the server shows "Account connected"
                 // instead of redirecting.
-                let session = ASWebAuthenticationSession(url: url, callback: .customScheme("liliree")) { [weak self] _, error in
+                let session = ASWebAuthenticationSession(url: url, callback: .customScheme("liliree-login")) { [weak self] _, error in
                     Task { @MainActor in self?.finish(error) }
                 }
                 session.presentationContextProvider = self
