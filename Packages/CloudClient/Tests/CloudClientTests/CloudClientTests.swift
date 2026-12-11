@@ -217,6 +217,7 @@ private actor SyncFolderStorage {
     private let readHeaders: [String: String]
     private let writeHeaders: [String: String]
     private let successWriteStatus: Int
+    private(set) var readRequests: [[String: String]] = []
     private(set) var writeRequests: [[String: String]] = []
     private(set) var writtenData: [Data] = []
 
@@ -266,8 +267,9 @@ private actor SyncFolderStorage {
         return Data("{}".utf8)
     }
 
-    func readResponse(_ path: DAVPath) throws -> CloudClient.SyncFileResponse {
-        CloudClient.SyncFileResponse(data: try read(path), response: try response(status: 200, headers: readHeaders))
+    func readResponse(_ path: DAVPath, options: NKRequestOptions) throws -> CloudClient.SyncFileResponse {
+        readRequests.append(options.customHeader ?? [:])
+        return CloudClient.SyncFileResponse(data: try read(path), response: try response(status: 200, headers: readHeaders))
     }
 
     func write(_ data: Data, path: DAVPath, options: NKRequestOptions) throws -> CloudClient.SyncFileResponse {
@@ -296,7 +298,7 @@ private actor SyncFolderStorage {
 
 private func cachedSyncFolderClient(_ storage: SyncFolderStorage) throws -> CloudClient {
     let transport = CloudClient.SyncFileTransport(
-        read: { try await storage.readResponse($0) },
+        read: { try await storage.readResponse($0, options: $1) },
         write: { try await storage.write($0, path: $1, options: $2) },
         createFolder: { await storage.createFolder($0) }
     )
@@ -416,7 +418,7 @@ struct TestCredentialStore: NextcloudCredentialStore {
 @Test(arguments: [201, 204])
 func ifMatchSendsQuotedETagAndReturnsNewETag(status: Int) async throws {
     let storage = SyncFolderStorage(
-        readHeaders: ["ETag": "\"old-version\""],
+        readHeaders: ["ETag": "\"old-version\"", "OC-ETag": "\"other-version\""],
         writeHeaders: ["eTAG": "\"new-version\"", "OC-ETag": "fallback"], successWriteStatus: status
     )
     let cloud = try cachedSyncFolderClient(storage)
@@ -424,6 +426,7 @@ func ifMatchSendsQuotedETagAndReturnsNewETag(status: Int) async throws {
     let read = try await cloud.readVersionedFile(at: path)
     #expect(read.data == Data("{}".utf8))
     #expect(read.etag == "\"old-version\"")
+    #expect(await storage.readRequests == [["Accept-Encoding": "identity"]])
     let etag = try #require(read.etag)
     let data = Data("{\"percent\":50}".utf8)
     let result = try await cloud.writeFile(data, to: path, condition: .ifMatch(etag))
@@ -510,6 +513,26 @@ func ifAbsentRecreatesMissingParentAndRetainsCondition(status: Int) async throws
 @Test func versionedReadDoesNotGuessAnETag() async throws {
     let storage = SyncFolderStorage(readHeaders: ["OC-ETag": "not-a-get-etag"])
     let cloud = try cachedSyncFolderClient(storage)
+    let result = try await cloud.readVersionedFile(at: "/.liliree/settings.json")
+    #expect(result == VersionedData(data: Data("{}".utf8)))
+}
+
+@Test(arguments: [#"W/"version""#, #""version-gzip""#, #""version-br""#])
+func versionedReadFallsBackToStrongOCETag(etag: String) async throws {
+    let storage = SyncFolderStorage(readHeaders: ["ETag": etag, "oc-etag": #""file-version""#])
+    let cloud = try cachedSyncFolderClient(storage)
+    let result = try await cloud.readVersionedFile(at: "/.liliree/settings.json")
+    #expect(result == VersionedData(data: Data("{}".utf8), etag: #""file-version""#))
+}
+
+@Test(
+    arguments: [#"W/"version""#, #""version-gzip""#, #""version-br""#],
+    [nil, #"W/"file-version""#, #""file-version-gzip""#, #""file-version-br""#, "unquoted", #""one", "two""#] as [String?]
+)
+func versionedReadOmitsUnusableETags(etag: String, ocETag: String?) async throws {
+    var headers = ["ETag": etag]
+    headers["OC-ETag"] = ocETag
+    let cloud = try cachedSyncFolderClient(SyncFolderStorage(readHeaders: headers))
     let result = try await cloud.readVersionedFile(at: "/.liliree/settings.json")
     #expect(result == VersionedData(data: Data("{}".utf8)))
 }

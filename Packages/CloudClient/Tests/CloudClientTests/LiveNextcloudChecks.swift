@@ -84,7 +84,8 @@ private struct LiveSettings: Sendable {
     private func checkFiles(using cloud: CloudClient, directory: String) async -> [(String, Bool)] {
         let file = directory + "/state.json"
         let first = Data(#"{"value":1}"#.utf8)
-        let second = Data(#"{"value":2}"#.utf8)
+        // Make this representation large enough to exercise common compression thresholds.
+        let second = Data((#"{"value":2,"text":""# + String(repeating: "a", count: 2048) + #""}"#).utf8)
         let unwanted = Data(#"{"value":3}"#.utf8)
 
         let originalETag = try? await cloud.writeFile(first, to: file, condition: .ifAbsent)
@@ -106,6 +107,21 @@ private struct LiveSettings: Sendable {
         }
         let createPreserved = (try? await cloud.readFile(at: file)) == currentBytes
 
+        let versionedRead = try? await cloud.readVersionedFile(at: file)
+        let readETagIsStrongOrAbsent = versionedRead.map { read in
+            guard let tag = read.etag else { return true }
+            return tag.hasPrefix("\"") && tag.hasSuffix("\"") && !tag.hasSuffix("-gzip\"") && !tag.hasSuffix("-br\"")
+        } ?? false
+        var readETagAccepted = false
+        if let versionedRead, versionedRead.data == currentBytes, let etag = versionedRead.etag {
+            do {
+                _ = try await cloud.writeFile(unwanted, to: file, condition: .ifMatch(etag))
+                readETagAccepted = try await cloud.readFile(at: file) == unwanted
+            } catch {
+                readETagAccepted = false
+            }
+        }
+
         let missingParent = directory + "/missing-parent"
         let missingNested = missingParent + "/state.json"
         let parentRejected = await matches(.preconditionFailed(path: missingNested)) {
@@ -125,6 +141,8 @@ private struct LiveSettings: Sendable {
             ("If-None-Match: * returns preconditionFailed and preserves the file", createRejected && createPreserved),
             ("Current If-Match writes new bytes and returns a new ETag",
              updatedETag?.isEmpty == false && updatedETag != originalETag && stalePreserved),
+            ("GET ETag works for If-Match and writes new bytes", readETagAccepted),
+            ("GET ETag is strong and has no compression suffix, or is absent", readETagIsStrongOrAbsent),
             ("Missing parent returns preconditionFailed without creating a folder", parentRejected && parentStillMissing),
             ("Missing file read returns notFound", missingRead)
         ]

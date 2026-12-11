@@ -132,9 +132,9 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - Nextcloud app passwords are saved as synchronizable iCloud Keychain items. Existing device-only items still load and can be removed.
 - Sync JSON reads and writes are scoped to the device's configured sync folder. Encrypted folders and their descendants are refused.
 - Folder checks are cached per CloudClient session. A missing file keeps the cache. A failed folder check for a missing or encrypted folder, or a write into a missing folder, clears it.
-- Versioned JSON reads return the GET response's exact `ETag`, or nil. Conditional PUTs use NextcloudKit 7.7.0 `uploadAsync` with `NKRequestOptions(customHeader:)` for `If-Match` / `If-None-Match: *`; return the raw `ETag` (falling back to `OC-ETag`) without changing quotes.
+- Versioned JSON reads request `Accept-Encoding: identity` and return a strong, unmodified `ETag` or `OC-ETag` in that order. Reads return nil when both headers lack a usable tag. Conditional PUTs use NextcloudKit 7.7.0 `uploadAsync` with `NKRequestOptions(customHeader:)` for `If-Match` and `If-None-Match: *`, and return the raw `ETag` or `OC-ETag`.
 - HTTP 412 throws `preconditionFailed` and keeps folder checks cached. Missing parents invalidate checks; `.always` and `.ifAbsent` recreate and retry once, while `.ifMatch` fails without recreation.
-- PR #55 adds opt-in live Nextcloud checks for PUT etags, both conditional headers, missing parents and missing files. The simulator build and all 35 CloudClient unit tests passed. The live suite skips in CI and awaits an owner run against Nextcloud. See [docs/live-checks.md](docs/live-checks.md) in that PR.
+- The opt-in live suite from PR #55 now also checks that a GET ETag works in a conditional PUT and that versioned reads return a strong ETag without a compression suffix, or nil. All 37 CloudClient unit tests passed on macOS and on the iOS simulator. The expanded suite passed against a live Nextcloud server. See [docs/live-checks.md](docs/live-checks.md).
 - Cross-device setup and device verification are pending.
 
 ### SyncEngine
