@@ -45,17 +45,38 @@ import os
     #expect(try keychain.loadDeviceOnly(account)?.userID == "legacy-reader")
 }
 
-@Test func keychainLoadKeepsTheLocalItemAndRetriesSyncedDeletion() throws {
+@Test func keychainLoadKeepsTheLocalItemAndRetriesSyncedDeletionWhenPasswordsMatch() throws {
     let account = try sampleAccount()
     let items = try KeychainItems(failedDeletes: 1)
     let keychain = NextcloudKeychain(operations: items.operations)
 
     #expect(try keychain.load(account)?.userID == "legacy-reader")
     #expect(items.hasLocal && items.hasSynced)
-    try keychain.save(NextcloudCredential(userID: "local-reader", appPassword: "local-test-password"), for: account)
+    try keychain.save(NextcloudCredential(userID: "local-reader", appPassword: KeychainItems.legacy.appPassword), for: account)
     #expect(try keychain.load(account)?.userID == "local-reader")
     #expect(items.events == [.loadBoth, .saveLocal, .deleteSynced, .saveLocal, .updateLocal, .loadBoth, .deleteSynced])
     #expect(items.hasLocal && !items.hasSynced)
+}
+
+@Test func keychainLoadKeepsASyncedItemWithADifferentPassword() throws {
+    let account = try sampleAccount()
+    let local = NextcloudCredential(userID: "local-reader", appPassword: "local-test-password")
+    let items = try KeychainItems(local: local)
+    let keychain = NextcloudKeychain(operations: items.operations)
+
+    #expect(try keychain.load(account)?.appPassword == local.appPassword)
+    #expect(items.events == [.loadBoth])
+    #expect(items.hasLocal && items.hasSynced)
+}
+
+@Test func keychainLoadLeavesASyncedItemWhenSavingTheLocalCopyFails() throws {
+    let account = try sampleAccount()
+    let items = try KeychainItems(failedAdds: 1)
+    let keychain = NextcloudKeychain(operations: items.operations)
+
+    #expect(throws: (any Error).self) { try keychain.load(account) }
+    #expect(items.events == [.loadBoth, .saveLocal])
+    #expect(items.hasSynced && !items.hasLocal)
 }
 
 @Test func restoreSignInLeavesASyncedOnlyItemUntouched() async throws {
@@ -77,23 +98,31 @@ private func sampleAccount() throws -> CloudAccount {
     CloudAccount(provider: .nextcloud, serverURL: try #require(URL(string: "https://cloud.example")), loginName: "reader")
 }
 
-private struct KeychainItems: Sendable {
+struct KeychainItems: Sendable {
+    static let legacy = NextcloudCredential(userID: "legacy-reader", appPassword: "legacy-test-password")
+
     enum Event: Equatable {
-        case loadBoth, loadLocal, saveLocal, updateLocal, deleteSynced
+        case loadBoth, loadLocal, saveLocal, updateLocal, deleteSynced, deleteBoth
     }
 
     private struct State {
         var local: Data?
         var synced: Data?
+        var failedAdds: Int
         var failedDeletes: Int
         var events: [Event] = []
     }
 
     private let state: OSAllocatedUnfairLock<State>
 
-    init(failedDeletes: Int = 0) throws {
-        let legacy = NextcloudCredential(userID: "legacy-reader", appPassword: "legacy-test-password")
-        state = OSAllocatedUnfairLock(initialState: State(synced: try JSONEncoder().encode(legacy), failedDeletes: failedDeletes))
+    init(local: NextcloudCredential? = nil, hasSynced: Bool = true, failedAdds: Int = 0, failedDeletes: Int = 0) throws {
+        let encoder = JSONEncoder()
+        state = OSAllocatedUnfairLock(initialState: State(
+            local: try local.map(encoder.encode),
+            synced: hasSynced ? try encoder.encode(Self.legacy) : nil,
+            failedAdds: failedAdds,
+            failedDeletes: failedDeletes
+        ))
     }
 
     var events: [Event] { state.withLock { $0.events } }
@@ -134,6 +163,10 @@ private struct KeychainItems: Sendable {
         let data = attributes[kSecValueData as String] as? Data
         return state.withLock { state in
             state.events.append(.saveLocal)
+            if state.failedAdds > 0 {
+                state.failedAdds -= 1
+                return errSecInteractionNotAllowed
+            }
             guard state.local == nil else { return errSecDuplicateItem }
             state.local = data
             return errSecSuccess
@@ -153,13 +186,17 @@ private struct KeychainItems: Sendable {
     }
 
     private func delete(_ query: CFDictionary) -> OSStatus {
-        #expect((query as NSDictionary)[kSecAttrSynchronizable as String] as? Bool == true)
+        let selector = (query as NSDictionary)[kSecAttrSynchronizable as String]
+        let both = selector as? String == kSecAttrSynchronizableAny as String
+        #expect(both || selector as? Bool == true)
         return state.withLock { state in
-            state.events.append(.deleteSynced)
+            state.events.append(both ? .deleteBoth : .deleteSynced)
             if state.failedDeletes > 0 {
                 state.failedDeletes -= 1
                 return errSecInteractionNotAllowed
             }
+            guard state.synced != nil || (both && state.local != nil) else { return errSecItemNotFound }
+            if both { state.local = nil }
             state.synced = nil
             return errSecSuccess
         }

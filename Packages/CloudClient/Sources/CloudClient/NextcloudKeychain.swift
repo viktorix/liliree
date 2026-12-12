@@ -35,12 +35,13 @@ struct NextcloudKeychain: NextcloudCredentialStore {
         try Self.lock.withLock {
             let items = try loadItems(for: account, synchronizable: kSecAttrSynchronizableAny)
             let local = items.first { !Self.isSynchronizable($0) }
-            guard let item = local ?? items.first else { return nil }
+            let synced = items.first(where: Self.isSynchronizable)
+            guard let item = local ?? synced else { return nil }
             let credential = try decode(item)
             if local == nil {
                 try saveDeviceOnly(credential, for: account)
             }
-            if items.contains(where: Self.isSynchronizable) {
+            if let synced, local == nil || (try? decode(synced))?.appPassword == credential.appPassword {
                 // The local copy is usable even if deleting the legacy item needs another try.
                 _ = operations.delete(query(for: account, synchronizable: true) as CFDictionary)
             }
