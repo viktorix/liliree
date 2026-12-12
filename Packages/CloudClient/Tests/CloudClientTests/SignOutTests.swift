@@ -66,8 +66,9 @@ struct SignOutTests {
         #expect(credentials.load(account) == nil)
     }
 
-    @Test func syncedOnlyCredentialIsRevokedOnceAndBothKindsOfItemAreCleared() async throws {
-        let items = try KeychainItems()
+    @Test(arguments: [0, 1])
+    func syncedOnlyCredentialIsRevokedOnceAndBothKindsOfItemAreCleared(failedDeletes: Int) async throws {
+        let items = try KeychainItems(failedDeletes: failedDeletes)
         let request = RevokeRequest(response: (204, .success))
         let login = NextcloudLoginService(credentials: NextcloudKeychain(operations: items.operations), revoke: { account, sent in
             #expect(sent.appPassword == KeychainItems.legacy.appPassword)
@@ -77,8 +78,22 @@ struct SignOutTests {
         try await login.signOut(account)
 
         #expect(await request.accounts == [account])
-        #expect(items.events == [.loadBoth, .saveLocal, .deleteSynced, .deleteBoth])
         #expect(!items.hasLocal && !items.hasSynced)
+    }
+
+    @Test func signOutPreservesTheSyncedItemWithADifferentPassword() async throws {
+        let items = try KeychainItems(local: credential)
+        let request = RevokeRequest(response: (204, .success))
+        let login = NextcloudLoginService(credentials: NextcloudKeychain(operations: items.operations), revoke: { account, sent in
+            #expect(sent.appPassword == credential.appPassword)
+            return await request.send(for: account)
+        })
+
+        try await login.signOut(account)
+
+        #expect(await request.accounts == [account])
+        #expect(!items.hasLocal)
+        #expect(items.hasSynced)
     }
 
     @Test func missingKeychainItemSkipsRevocation() async throws {

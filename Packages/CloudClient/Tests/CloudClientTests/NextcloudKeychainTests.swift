@@ -20,12 +20,12 @@ import os
     #expect(update[kSecAttrAccessible as String] == nil)
 }
 
-@Test func keychainRemovalMatchesBothKindsOfItem() throws {
+@Test func keychainRemovalCanTargetOnlyTheDeviceItem() throws {
     let account = try sampleAccount()
     let keychain = NextcloudKeychain()
-    let remove = keychain.removeQuery(for: account)
+    let remove = keychain.removeQuery(for: account, includingSynced: false)
 
-    #expect(remove[kSecAttrSynchronizable as String] as? String == kSecAttrSynchronizableAny as String)
+    #expect(remove[kSecAttrSynchronizable as String] as? Bool == false)
     #expect(remove[kSecAttrAccount as String] as? String == "https://cloud.example\nreader")
     #expect(remove[kSecAttrService as String] as? String == "com.liliree.reader.nextcloud")
     #expect(remove[kSecAttrAccessible as String] == nil)
@@ -102,7 +102,7 @@ struct KeychainItems: Sendable {
     static let legacy = NextcloudCredential(userID: "legacy-reader", appPassword: "legacy-test-password")
 
     enum Event: Equatable {
-        case loadBoth, loadLocal, saveLocal, updateLocal, deleteSynced, deleteBoth
+        case loadBoth, loadLocal, saveLocal, updateLocal, deleteLocal, deleteSynced, deleteBoth
     }
 
     private struct State {
@@ -188,16 +188,22 @@ struct KeychainItems: Sendable {
     private func delete(_ query: CFDictionary) -> OSStatus {
         let selector = (query as NSDictionary)[kSecAttrSynchronizable as String]
         let both = selector as? String == kSecAttrSynchronizableAny as String
-        #expect(both || selector as? Bool == true)
+        let synced = selector as? Bool
+        #expect(both || synced != nil)
         return state.withLock { state in
-            state.events.append(both ? .deleteBoth : .deleteSynced)
+            let event: Event = synced == true ? .deleteSynced : .deleteLocal
+            state.events.append(both ? .deleteBoth : event)
             if state.failedDeletes > 0 {
                 state.failedDeletes -= 1
                 return errSecInteractionNotAllowed
             }
-            guard state.synced != nil || (both && state.local != nil) else { return errSecItemNotFound }
-            if both { state.local = nil }
-            state.synced = nil
+            let deleteLocal = both || synced == false
+            let deleteSynced = both || synced == true
+            guard (deleteLocal && state.local != nil) || (deleteSynced && state.synced != nil) else {
+                return errSecItemNotFound
+            }
+            if deleteLocal { state.local = nil }
+            if deleteSynced { state.synced = nil }
             return errSecSuccess
         }
     }

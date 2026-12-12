@@ -23,7 +23,7 @@ struct NextcloudKeychain: NextcloudCredentialStore {
         var delete: @Sendable (CFDictionary) -> OSStatus = { SecItemDelete($0) }
     }
 
-    // Keep the migration's read, save, and delete together across Keychain clients.
+    // Keep credential reads and their dependent writes together across Keychain clients.
     private static let lock = OSAllocatedUnfairLock()
     private let operations: Operations
 
@@ -41,7 +41,7 @@ struct NextcloudKeychain: NextcloudCredentialStore {
             if local == nil {
                 try saveDeviceOnly(credential, for: account)
             }
-            if let synced, local == nil || (try? decode(synced))?.appPassword == credential.appPassword {
+            if canRemoveSyncedItem(synced, local: local) {
                 // The local copy is usable even if deleting the legacy item needs another try.
                 _ = operations.delete(query(for: account, synchronizable: true) as CFDictionary)
             }
@@ -72,6 +72,13 @@ struct NextcloudKeychain: NextcloudCredentialStore {
         return try JSONDecoder().decode(NextcloudCredential.self, from: data)
     }
 
+    private func canRemoveSyncedItem(_ synced: [String: Any]?, local: [String: Any]?) -> Bool {
+        guard let synced else { return false }
+        guard let local else { return true }
+        guard let localPassword = (try? decode(local))?.appPassword else { return false }
+        return (try? decode(synced))?.appPassword == localPassword
+    }
+
     func save(_ credential: NextcloudCredential, for account: CloudAccount) throws {
         try Self.lock.withLock { try saveDeviceOnly(credential, for: account) }
     }
@@ -88,7 +95,11 @@ struct NextcloudKeychain: NextcloudCredentialStore {
 
     func remove(_ account: CloudAccount) throws {
         try Self.lock.withLock {
-            let status = operations.delete(removeQuery(for: account) as CFDictionary)
+            let items = try loadItems(for: account, synchronizable: kSecAttrSynchronizableAny)
+            let local = items.first { !Self.isSynchronizable($0) }
+            let synced = items.first(where: Self.isSynchronizable)
+            let includingSynced = canRemoveSyncedItem(synced, local: local)
+            let status = operations.delete(removeQuery(for: account, includingSynced: includingSynced) as CFDictionary)
             if status != errSecItemNotFound { try check(status) }
         }
     }
@@ -116,8 +127,8 @@ struct NextcloudKeychain: NextcloudCredentialStore {
         query(for: account, synchronizable: false)
     }
 
-    func removeQuery(for account: CloudAccount) -> [String: Any] {
-        query(for: account, synchronizable: kSecAttrSynchronizableAny)
+    func removeQuery(for account: CloudAccount, includingSynced: Bool) -> [String: Any] {
+        query(for: account, synchronizable: includingSynced ? kSecAttrSynchronizableAny : false)
     }
 
     private func query(for account: CloudAccount, synchronizable: Any) -> [String: Any] {
