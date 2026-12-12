@@ -10,12 +10,18 @@ import Observation
 @Observable
 public final class AccountStore {
     public private(set) var account: CloudAccount?
+    public private(set) var failedRevocationHost: String?
 
     @ObservationIgnored private let file: URL
+    @ObservationIgnored private let revocationNoticeFile: URL
 
     public init(directory: LibraryDirectory = .default) {
         file = directory.root.appending(path: "account.json")
+        revocationNoticeFile = directory.root.appending(path: "failed-revocation.json")
         account = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(CloudAccount.self, from: $0) }
+        failedRevocationHost = (try? Data(contentsOf: revocationNoticeFile)).flatMap {
+            try? JSONDecoder().decode(String.self, from: $0)
+        }
     }
 
     public func signedIn(_ account: CloudAccount) {
@@ -34,7 +40,19 @@ public final class AccountStore {
         library.removeServerLibrary()
         signedOut()
         await sync.setAccount(nil, books: library.books)
-        try? await login.signOut(account)
+        do {
+            try await login.signOut(account)
+        } catch {
+            // The local credential is gone even if the revoke was cancelled.
+            guard let host = account.serverURL.host() else { return }
+            failedRevocationHost = host
+            try? JSONEncoder().encode(host).write(to: revocationNoticeFile, options: .atomic)
+        }
+    }
+
+    public func dismissRevocationNotice() {
+        failedRevocationHost = nil
+        try? FileManager.default.removeItem(at: revocationNoticeFile)
     }
 
     public func signedOut() {

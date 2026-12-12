@@ -206,8 +206,9 @@ struct DeviceSetupModelTests {
         #expect(await fixture.login.events.isEmpty)
     }
 
-    @Test func differentAccountSignsOutBeforeRestoring() async throws {
-        let fixture = Fixture(restoring: .success(account))
+    @Test(arguments: [nil, CloudError.offline])
+    func differentAccountSignsOutBeforeRestoring(revokeError: CloudError?) async throws {
+        let fixture = Fixture(restoring: .success(account), revokeError: revokeError)
         fixture.accounts.signedIn(other)
         await fixture.sync.setAccount(other, books: [])
         await fixture.library.addFolder("/Books")
@@ -222,6 +223,7 @@ struct DeviceSetupModelTests {
         #expect(await fixture.login.events == [.signOut(other), .restore(account)])
         #expect(fixture.library.folders.isEmpty)
         #expect(fixture.accounts.account == account)
+        #expect(fixture.accounts.failedRevocationHost == (revokeError == nil ? nil : "books.example"))
         #expect(fixture.directory.configuration(for: account).folderPath == folder)
     }
 
@@ -435,6 +437,7 @@ struct DeviceSetupModelTests {
 
         @MainActor init(
             restoring result: Result<CloudAccount?, CloudError> = .success(nil),
+            revokeError: CloudError? = nil,
             beforeRestoreReturns: @escaping @Sendable () async -> Void = {}
         ) {
             let root = URL.temporaryDirectory.appending(path: "DeviceSetupTests-\(UUID().uuidString)")
@@ -453,7 +456,7 @@ struct DeviceSetupModelTests {
                     return storage
                 }
             )
-            let login = RecordingLogin(result: result, beforeRestoreReturns: beforeRestoreReturns)
+            let login = RecordingLogin(result: result, revokeError: revokeError, beforeRestoreReturns: beforeRestoreReturns)
             self.starts = starts
             self.directory = directory
             self.libraryDirectory = libraryDirectory
@@ -478,6 +481,7 @@ private actor RecordingLogin: CloudLoginService {
     }
 
     let result: Result<CloudAccount?, CloudError>
+    private let revokeError: CloudError?
     private let mock = MockCloudLoginService()
     private(set) var events: [Event] = []
 
@@ -485,9 +489,11 @@ private actor RecordingLogin: CloudLoginService {
 
     init(
         result: Result<CloudAccount?, CloudError>,
+        revokeError: CloudError?,
         beforeRestoreReturns: @escaping @Sendable () async -> Void
     ) {
         self.result = result
+        self.revokeError = revokeError
         self.beforeRestoreReturns = beforeRestoreReturns
     }
 
@@ -504,5 +510,8 @@ private actor RecordingLogin: CloudLoginService {
 
     func completeLogin(_ flow: LoginFlow) async throws -> CloudAccount { try await mock.completeLogin(flow) }
 
-    func signOut(_ account: CloudAccount) async throws { events.append(.signOut(account)) }
+    func signOut(_ account: CloudAccount) async throws {
+        events.append(.signOut(account))
+        if let revokeError { throw revokeError }
+    }
 }
