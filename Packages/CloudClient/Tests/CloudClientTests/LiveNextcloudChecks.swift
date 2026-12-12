@@ -7,6 +7,20 @@ import XCTest
 /// of the scratch collection, since CloudClient does not delete folders.
 final class LiveNextcloudChecks: XCTestCase {
     func testConditionalSyncWrites() async throws {
+        try await liveSettings().run()
+    }
+
+    func testRestoreSignIn() async throws {
+        let settings = try liveSettings()
+        let account = settings.account
+        let service = NextcloudLoginService(credentials: LiveCredentials(credential: settings.credential))
+        let restored = try await service.restoreSignIn(
+            provider: account.provider, serverURL: account.serverURL, loginName: account.loginName
+        )
+        XCTAssertTrue(restored == account, "The stored app password should restore the test account.")
+    }
+
+    private func liveSettings() throws -> LiveSettings {
         #if os(macOS)
         let environment = ProcessInfo.processInfo.environment
         guard environment["CI"] == nil, environment["GITHUB_ACTIONS"] == nil else {
@@ -15,7 +29,7 @@ final class LiveNextcloudChecks: XCTestCase {
         guard LiveSettings.requiredVariables.allSatisfy({ !(environment[$0] ?? "").isEmpty }) else {
             throw XCTSkip("Set LILIREE_LIVE_URL, LILIREE_LIVE_USER, LILIREE_LIVE_APP_PASSWORD and LILIREE_LIVE_FOLDER.")
         }
-        try await LiveSettings(environment: environment).run()
+        return try LiveSettings(environment: environment)
         #else
         throw XCTSkip("Live Nextcloud checks run only in a local macOS SwiftPM test process.")
         #endif
