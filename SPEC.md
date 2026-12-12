@@ -205,7 +205,7 @@ Each phase ends with a build on a real device via TestFlight.
 - **Typography sync (off by default):** font, size, line spacing, margins, theme, and default reading mode stay per device unless the user turns on Settings → "Sync typography across devices". The toggle itself is per device. When on, the device reads and writes typography in `settings.json`; when off, it ignores those keys.
 
 **Device setup (adding a second device)**
-- **iCloud Keychain:** store the app password as a synchronizable Keychain item. A device on the same Apple ID can connect without logging in again.
+- **App passwords:** each device gets its own app password through Login Flow v2, stored in the Keychain on that device only. Signing out revokes this device's app password on the server and removes it; other devices stay signed in.
 - **QR handoff:** Settings → "Set up another device" shows a QR code with provider type, server URL, username, and sync folder path. **Never credentials.** The new device scans it, then runs the normal login with everything prefilled.
 - After connecting, the new device reads the sync folder and restores library, collections, settings, and progress. No other setup.
 

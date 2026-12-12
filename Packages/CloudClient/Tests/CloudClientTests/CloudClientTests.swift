@@ -382,22 +382,6 @@ private func syncFolderClient(
     await #expect(throws: CloudError.invalidServerURL) { try await service.completeLogin(flow) }
 }
 
-@Test func signsOutAndRevokesLocalAccessToTheStoredCredential() async throws {
-    let account = CloudAccount(
-        provider: .nextcloud, serverURL: try #require(URL(string: "https://cloud.example")),
-        loginName: UUID().uuidString
-    )
-    let credentials = TestCredentialStore()
-    credentials.save(NextcloudCredential(userID: "reader", appPassword: "test-password"), for: account)
-    let service: any CloudLoginService = NextcloudLoginService(credentials: credentials)
-    try await service.signOut(account)
-    try await service.signOut(account)
-    #expect(credentials.load(account) == nil)
-
-    let files: any CloudFileService = try CloudClient(account: account, credentials: credentials)
-    await #expect(throws: CloudError.unauthorized) { try await files.listFolder(at: "/") }
-}
-
 // The standalone Swift package runner has no Keychain entitlement.
 struct TestCredentialStore: NextcloudCredentialStore {
     private let accounts = OSAllocatedUnfairLock(initialState: [CloudAccount: NextcloudCredential]())
@@ -405,6 +389,8 @@ struct TestCredentialStore: NextcloudCredentialStore {
     func load(_ account: CloudAccount) -> NextcloudCredential? {
         accounts.withLock { $0[account] }
     }
+
+    func loadDeviceOnly(_ account: CloudAccount) -> NextcloudCredential? { load(account) }
 
     func save(_ credential: NextcloudCredential, for account: CloudAccount) {
         accounts.withLock { $0[account] = credential }

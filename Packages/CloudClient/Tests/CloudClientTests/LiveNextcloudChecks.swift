@@ -6,18 +6,32 @@ import XCTest
 /// Uses the production CloudClient transports. Direct DAV is only for ownership
 /// of the scratch collection, since CloudClient does not delete folders.
 final class LiveNextcloudChecks: XCTestCase {
-    func testConditionalSyncWrites() async throws {
-        try await liveSettings().run()
-    }
-
-    func testRestoreSignIn() async throws {
+    func testLiveNextcloud() async throws {
         let settings = try liveSettings()
+        try await settings.run()
         let account = settings.account
-        let service = NextcloudLoginService(credentials: LiveCredentials(credential: settings.credential))
+        let credentials = TestCredentialStore()
+        credentials.save(settings.credential, for: account)
+        let service = NextcloudLoginService(credentials: credentials)
         let restored = try await service.restoreSignIn(
             provider: account.provider, serverURL: account.serverURL, loginName: account.loginName
         )
-        XCTAssertTrue(restored == account, "The stored app password should restore the test account.")
+        guard restored == account else {
+            XCTFail("The stored app password should restore the test account.")
+            return
+        }
+
+        if ProcessInfo.processInfo.environment["LILIREE_LIVE_REVOKE"] == "1" {
+            print("Revoking the supplied Nextcloud app password now.")
+            try await service.signOut(account)
+            XCTAssertTrue(credentials.load(account) == nil, "Sign-out should clear the local credential.")
+
+            credentials.save(settings.credential, for: account)
+            let revoked = try await service.restoreSignIn(
+                provider: account.provider, serverURL: account.serverURL, loginName: account.loginName
+            )
+            XCTAssertTrue(revoked == nil, "The server should reject the revoked app password.")
+        }
     }
 
     private func liveSettings() throws -> LiveSettings {
@@ -172,6 +186,7 @@ private struct LiveCredentials: NextcloudCredentialStore {
     let credential: NextcloudCredential
 
     func load(_ account: CloudAccount) -> NextcloudCredential? { credential }
+    func loadDeviceOnly(_ account: CloudAccount) -> NextcloudCredential? { credential }
     func save(_ credential: NextcloudCredential, for account: CloudAccount) {}
     func remove(_ account: CloudAccount) {}
 }

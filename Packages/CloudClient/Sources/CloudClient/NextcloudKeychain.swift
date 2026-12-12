@@ -1,6 +1,7 @@
 import Core
 import Foundation
 import Security
+import os
 
 struct NextcloudCredential: Codable, Sendable {
     let userID: String
@@ -9,39 +10,90 @@ struct NextcloudCredential: Codable, Sendable {
 
 protocol NextcloudCredentialStore: Sendable {
     func load(_ account: CloudAccount) throws -> NextcloudCredential?
+    func loadDeviceOnly(_ account: CloudAccount) throws -> NextcloudCredential?
     func save(_ credential: NextcloudCredential, for account: CloudAccount) throws
     func remove(_ account: CloudAccount) throws
 }
 
 struct NextcloudKeychain: NextcloudCredentialStore {
+    struct Operations: Sendable {
+        var copy: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>) -> OSStatus = { SecItemCopyMatching($0, $1) }
+        var add: @Sendable (CFDictionary) -> OSStatus = { SecItemAdd($0, nil) }
+        var update: @Sendable (CFDictionary, CFDictionary) -> OSStatus = { SecItemUpdate($0, $1) }
+        var delete: @Sendable (CFDictionary) -> OSStatus = { SecItemDelete($0) }
+    }
+
+    // Keep the migration's read, save, and delete together across Keychain clients.
+    private static let lock = OSAllocatedUnfairLock()
+    private let operations: Operations
+
+    init(operations: Operations = Operations()) {
+        self.operations = operations
+    }
+
     func load(_ account: CloudAccount) throws -> NextcloudCredential? {
+        try Self.lock.withLock {
+            let items = try loadItems(for: account, synchronizable: kSecAttrSynchronizableAny)
+            let local = items.first { !Self.isSynchronizable($0) }
+            guard let item = local ?? items.first else { return nil }
+            let credential = try decode(item)
+            if local == nil {
+                try saveDeviceOnly(credential, for: account)
+            }
+            if items.contains(where: Self.isSynchronizable) {
+                // The local copy is usable even if deleting the legacy item needs another try.
+                _ = operations.delete(query(for: account, synchronizable: true) as CFDictionary)
+            }
+            return credential
+        }
+    }
+
+    func loadDeviceOnly(_ account: CloudAccount) throws -> NextcloudCredential? {
+        let items = try loadItems(for: account, synchronizable: false)
+        return try items.first.map(decode)
+    }
+
+    private func loadItems(for account: CloudAccount, synchronizable: Any) throws -> [[String: Any]] {
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(loadQuery(for: account) as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
+        let status = operations.copy(loadQuery(for: account, synchronizable: synchronizable) as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
         try check(status)
-        guard let items = result as? [[String: Any]],
-              let item = items.first(where: { $0[kSecAttrSynchronizable as String] as? Bool == true }) ?? items.first,
-              let data = item[kSecValueData as String] as? Data else { throw KeychainError(status: errSecDecode) }
+        guard let items = result as? [[String: Any]] else { throw KeychainError(status: errSecDecode) }
+        return items
+    }
+
+    private static func isSynchronizable(_ item: [String: Any]) -> Bool {
+        item[kSecAttrSynchronizable as String] as? Bool == true
+    }
+
+    private func decode(_ item: [String: Any]) throws -> NextcloudCredential {
+        guard let data = item[kSecValueData as String] as? Data else { throw KeychainError(status: errSecDecode) }
         return try JSONDecoder().decode(NextcloudCredential.self, from: data)
     }
 
     func save(_ credential: NextcloudCredential, for account: CloudAccount) throws {
+        try Self.lock.withLock { try saveDeviceOnly(credential, for: account) }
+    }
+
+    private func saveDeviceOnly(_ credential: NextcloudCredential, for account: CloudAccount) throws {
         let data = try JSONEncoder().encode(credential)
-        let status = SecItemAdd(addQuery(for: account, data: data) as CFDictionary, nil)
+        let status = operations.add(addQuery(for: account, data: data) as CFDictionary)
         if status == errSecDuplicateItem {
-            try check(SecItemUpdate(updateQuery(for: account) as CFDictionary, [kSecValueData as String: data] as CFDictionary))
+            try check(operations.update(updateQuery(for: account) as CFDictionary, itemAttributes(data: data) as CFDictionary))
         } else {
             try check(status)
         }
     }
 
     func remove(_ account: CloudAccount) throws {
-        let status = SecItemDelete(removeQuery(for: account) as CFDictionary)
-        if status != errSecItemNotFound { try check(status) }
+        try Self.lock.withLock {
+            let status = operations.delete(removeQuery(for: account) as CFDictionary)
+            if status != errSecItemNotFound { try check(status) }
+        }
     }
 
-    func loadQuery(for account: CloudAccount) -> [String: Any] {
-        var query = removeQuery(for: account)
+    private func loadQuery(for account: CloudAccount, synchronizable: Any) -> [String: Any] {
+        var query = query(for: account, synchronizable: synchronizable)
         query[kSecReturnData as String] = true
         query[kSecReturnAttributes as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitAll
@@ -49,14 +101,18 @@ struct NextcloudKeychain: NextcloudCredentialStore {
     }
 
     func addQuery(for account: CloudAccount, data: Data) -> [String: Any] {
-        var query = updateQuery(for: account)
-        query[kSecValueData as String] = data
-        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        return query
+        updateQuery(for: account).merging(itemAttributes(data: data)) { _, attribute in attribute }
+    }
+
+    private func itemAttributes(data: Data) -> [String: Any] {
+        [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
     }
 
     func updateQuery(for account: CloudAccount) -> [String: Any] {
-        query(for: account, synchronizable: true)
+        query(for: account, synchronizable: false)
     }
 
     func removeQuery(for account: CloudAccount) -> [String: Any] {
@@ -64,12 +120,16 @@ struct NextcloudKeychain: NextcloudCredentialStore {
     }
 
     private func query(for account: CloudAccount, synchronizable: Any) -> [String: Any] {
-        [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.liliree.reader.nextcloud",
             kSecAttrAccount as String: account.serverURL.absoluteString + "\n" + account.loginName,
             kSecAttrSynchronizable as String: synchronizable,
         ]
+        #if os(macOS)
+        query[kSecUseDataProtectionKeychain as String] = true
+        #endif
+        return query
     }
 
     private func check(_ status: OSStatus) throws {
