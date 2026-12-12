@@ -174,11 +174,10 @@ enum Backend: Sendable {
         case .nextcloud: return NextcloudLoginService()
         case .mock:
             #if DEBUG
-            if UserDefaults.standard.bool(forKey: "LilireeMockRestore") {
-                return DeviceSetupMockLogin()
-            }
-            #endif
+            return AppMockLogin()
+            #else
             return MockCloudLoginService(approvalDelay: .seconds(3))
+            #endif
         }
     }
 
@@ -202,7 +201,7 @@ enum Backend: Sendable {
 }
 
 #if DEBUG
-private struct DeviceSetupMockLogin: CloudLoginService {
+private struct AppMockLogin: CloudLoginService {
     static let account = CloudAccount(
         provider: .nextcloud, serverURL: URL(string: "https://cloud.example")!, loginName: "reader"
     )
@@ -210,9 +209,12 @@ private struct DeviceSetupMockLogin: CloudLoginService {
     private let mock = MockCloudLoginService(
         approvalDelay: .seconds(3), restoreSignInResult: .success(account)
     )
+    private let restoresAccount = UserDefaults.standard.bool(forKey: "LilireeMockRestore")
     private let restoreDelay = UserDefaults.standard.double(forKey: "LilireeMockRestoreDelay")
+    private let revokeFails = UserDefaults.standard.bool(forKey: "LilireeMockRevokeFails")
 
     func restoreSignIn(provider: BookSource.Provider, serverURL: URL, loginName: String) async throws -> CloudAccount? {
+        guard restoresAccount else { return nil }
         guard CloudAccount(provider: provider, serverURL: serverURL, loginName: loginName) == Self.account else { return nil }
         if restoreDelay > 0 { try await Task.sleep(for: .seconds(restoreDelay)) }
         return try await mock.restoreSignIn(provider: provider, serverURL: serverURL, loginName: loginName)
@@ -220,7 +222,10 @@ private struct DeviceSetupMockLogin: CloudLoginService {
 
     func beginLogin(serverURL: URL) async throws -> LoginFlow { try await mock.beginLogin(serverURL: serverURL) }
     func completeLogin(_ flow: LoginFlow) async throws -> CloudAccount { try await mock.completeLogin(flow) }
-    func signOut(_ account: CloudAccount) async throws { try await mock.signOut(account) }
+    func signOut(_ account: CloudAccount) async throws {
+        try await mock.signOut(account)
+        if revokeFails { throw CloudError.offline }
+    }
 }
 #endif
 
@@ -457,7 +462,7 @@ struct RootView: View {
             }
         }
         if mockCloud != nil, defaults.bool(forKey: "LilireeMockSignedIn"), accounts.account == nil {
-            accounts.signedIn(DeviceSetupMockLogin.account)
+            accounts.signedIn(AppMockLogin.account)
         }
         if mockCloud != nil, defaults.bool(forKey: "LilireeMockRelink") {
             let earlier: [(String, String?, String, Double)] = [
@@ -542,6 +547,13 @@ struct SettingsView: View {
                     } else {
                         Button("Sign In…", action: showSignIn)
                     }
+                    if let host = accounts.failedRevocationHost {
+                        VStack(alignment: .leading) {
+                            Text("Liliree couldn't remove this \(UIDevice.current.model)'s app password from \(host). Remove it on your server under Settings → Security.")
+                            Button("Dismiss", action: accounts.dismissRevocationNotice)
+                                .buttonStyle(.borderless)
+                        }
+                    }
                 } header: {
                     Text("Account")
                 } footer: {
@@ -581,7 +593,7 @@ struct SettingsView: View {
             .confirmationDialog("Sign Out?", isPresented: $confirmingSignOut, titleVisibility: .visible) {
                 Button("Sign Out", role: .destructive, action: signOut)
             } message: {
-                Text("Books from your server will be removed from this device. Books on This Device stay.")
+                Text("Books from your server will be removed from this device. Books on This Device stay. Your other devices stay signed in.")
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
