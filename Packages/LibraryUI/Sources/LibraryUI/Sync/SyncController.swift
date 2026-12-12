@@ -497,6 +497,16 @@ public final class SyncController {
         return state
     }
 
+    public func savedConfiguration(for account: CloudAccount) -> SyncConfiguration {
+        directory.configuration(for: account)
+    }
+
+    /// Save before publishing the account so its first engine opens the chosen folder.
+    func saveConfigurationBeforeSignIn(_ configuration: SyncConfiguration, for account: CloudAccount) throws {
+        try directory.prepare()
+        try directory.save(configuration, for: account)
+    }
+
     /// Turns typography sync on or off for this device and account. Stored on this device only.
     public func setSyncTypography(_ enabled: Bool) throws {
         guard var accountEngine else { return }
