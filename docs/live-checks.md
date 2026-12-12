@@ -29,9 +29,15 @@ The local macOS suite skips if a variable is missing or CI is detected. Simulato
 runs always skip. The table shows the generated child name and pass/fail results.
 If the server cannot confirm cleanup, check the test parent for that child.
 
-`testRestoreSignIn` uses the supplied app password as an existing credential
-and verifies that the production profile request restores the test account. The
-test uses an in-memory credential store and reports through XCTest.
+After the file checks and scratch cleanup, the suite uses the supplied app
+password to verify that the production profile request restores the test account.
+The test uses an in-memory credential store and reports through XCTest.
+
+To opt in to the final revocation check, put `LILIREE_LIVE_REVOKE=1` before the
+`swift test` command in the example. **This revokes the exact app password you
+supply.** Use a disposable app password you created for this run. After the
+other checks pass, the suite calls sign-out and verifies that Nextcloud rejects
+that password. CI skips this check along with the rest of the live suite.
 
 | Check | Sync safety |
 | --- | --- |

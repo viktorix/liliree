@@ -2,6 +2,9 @@ import Core
 import Foundation
 import NextcloudKit
 import Testing
+#if canImport(UIKit)
+import UIKit
+#endif
 @testable import CloudClient
 
 struct RestoreSignInTests {
@@ -106,10 +109,9 @@ struct RestoreSignInTests {
         let loginName = account.loginName
         let login = NextcloudLoginService(
             credentials: credentials,
-            poll: { (server.absoluteString, loginName, "test-password", 200, .success) }
-        ) { account, credential in
-            await profile.request(account, credential)
-        }
+            poll: { _, _, _ in (server.absoluteString, loginName, "test-password", 200, .success) },
+            profile: { account, credential in await profile.request(account, credential) }
+        )
 
         #expect(try await login.completeLogin(flow) == account)
         #expect(try await login.restoreSignIn(provider: .nextcloud, serverURL: server, loginName: loginName) == account)
@@ -117,8 +119,44 @@ struct RestoreSignInTests {
         #expect(await profile.userIDs == [loginName, credential.userID])
     }
 
+    @MainActor @Test func loginFlowStartAndPollUseTheDeviceUserAgent() async throws {
+        let requests = LoginFlowRequests()
+        let login = NextcloudLoginService(
+            credentials: credentials,
+            start: { _, options in await requests.start(userAgent: options.customUserAgent) },
+            poll: { _, _, options in await requests.poll(userAgent: options.customUserAgent) },
+            profile: { _, _ in ("reader", 200, .success) }
+        )
+
+        let flow = try await login.beginLogin(serverURL: account.serverURL)
+        _ = try await login.completeLogin(flow)
+
+        #if canImport(UIKit)
+        let expected = "Liliree (\(UIDevice.current.model))"
+        #else
+        let expected = "Liliree"
+        #endif
+        #expect(await requests.userAgents == [expected, expected])
+        #expect(NextcloudSupport.userAgent == "Liliree")
+    }
+
     private func restore(using login: any CloudLoginService) async throws -> CloudAccount? {
         try await login.restoreSignIn(provider: account.provider, serverURL: account.serverURL, loginName: account.loginName)
+    }
+}
+
+private actor LoginFlowRequests {
+    private let server = URL(string: "https://cloud.example/nextcloud")!
+    private(set) var userAgents: [String?] = []
+
+    func start(userAgent: String?) -> NextcloudLoginService.StartResponse {
+        userAgents.append(userAgent)
+        return (server, server, "test-token")
+    }
+
+    func poll(userAgent: String?) -> NextcloudLoginService.PollResponse {
+        userAgents.append(userAgent)
+        return (server.absoluteString, "reader", "test-password", 200, .success)
     }
 }
 

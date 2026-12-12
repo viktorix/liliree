@@ -2,10 +2,21 @@ import Core
 import Foundation
 import NextcloudKit
 import os
+#if canImport(UIKit)
+import UIKit
+#endif
 
 enum NextcloudSupport {
     static let userAgent = "Liliree"
     private static let disableSDKLogging: Void = NKLogFileManager.configure(logLevel: .disabled)
+
+    @MainActor static var loginUserAgent: String {
+        #if canImport(UIKit)
+        "\(userAgent) (\(UIDevice.current.model))"
+        #else
+        userAgent
+        #endif
+    }
 
     static func makeKit() -> NextcloudKit {
         _ = disableSDKLogging
@@ -46,6 +57,11 @@ enum NextcloudSupport {
         case .notFound: throw CloudError.notFound(path: path)
         default: throw CloudError.server(statusCode: error.errorCode)
         }
+    }
+
+    static func isUnreachable(_ error: NKError, httpStatus: Int?) -> Bool {
+        // The SDK also classifies HTTP 502 as unreachable. Keep HTTP failures as server errors.
+        httpStatus == nil && (error.kind == .serverUnreachable || error.errorCode == NSURLErrorTimedOut)
     }
 
     static func installSession(in kit: NextcloudKit, id: String, account: CloudAccount, credential: NextcloudCredential) {

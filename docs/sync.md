@@ -118,9 +118,9 @@ Inside each store:
 | "Sync typography" toggle | No | Per device |
 | Device ID | No | A UUID the App generates once and keeps in the Keychain on this device only (readable after the first unlock, never synchronized), so it is never synced or restored to another device. Copies of the ID do appear in synced progress, sessions and device files |
 | Downloaded books | No | Books stay in your library folders; the app downloads them on open |
-| Account and app password | No | The app password is a synchronizable Keychain item, so iCloud Keychain carries it between your Apple devices. It never goes in the sync folder. |
+| Account and app password | No | The account is stored locally. Each device gets its own app password through Login Flow v2 and keeps it in the Keychain on that device only. Signing out revokes that password on Nextcloud and removes it locally. |
 
-**New-device setup:** Core defines a QR handoff payload with the provider, server URL (HTTPS only), login name, sync folder path and format version. It contains no app password or login token. The QR screens are not connected yet. The account is stored locally; iCloud Keychain can carry the app password, rather than the sync folder.
+**New-device setup:** Core defines a QR handoff payload with the provider, server URL (HTTPS only), login name, sync folder path and format version. It contains no app password or login token. The QR screens are not connected yet. A new device uses Login Flow v2 with the server prefilled. Reinstalling on the same device can restore sign-in if its Keychain item is still available.
 
 ---
 
@@ -445,7 +445,7 @@ Cache positions carry the file modification time. Backup positions have no impor
 | Changes or deletes an earlier key's files when relinking | Relinking only copies forward. |
 | Requires a guessed match to recover a changed book | Candidate ranking and conservative data checks let the App require confirmation whenever a match is uncertain. Automatic selection remains an App responsibility. |
 | Deletes marker tombstones | A device that was offline for a long time could otherwise bring back a marker you removed. The cost is at most one small file per book. |
-| Stores credentials in the sync folder | The app password goes through iCloud Keychain. The setup QR code never includes credentials. |
+| Stores credentials in the sync folder | Each app password is stored in the Keychain on its own device. The setup QR code never includes credentials. |
 | Modifies book contents to store reading state | The engine writes JSON state in the sync folder, so reading does not change the book's bytes or key. |
 
 ### Local quarantine
@@ -677,5 +677,5 @@ unless prefixed with `CoreTests`, `CloudClientTests`, `LibraryUITests` or `Reade
 | Invalid remote links keep cache and retry without advancing fingerprints | `LocalFileSafetyTests.invalidRemoteLinkFileIsSkippedAndRereadNextLaunch` |
 | Scope mismatches refuse local-store reuse | `EngineTests.customScopeAndUnsafeKeys`; `AppendixTests.corruptScopeRefusesReuseWithoutChangingBytes` |
 | Tombstones and quarantine archives are never automatically deleted | `AppendixTests.removalAdvancesMarkerByOnePersistedMillisecond`; `AppendixTests.restartRebuildsQuarantineRefillRequests`; `QuarantineTests.unreadableLocalFilesSurvivesRestart` |
-| Credentials use synchronizable Keychain storage; setup handoff excludes passwords | `CloudClientTests.keychainWritesUseSynchronizableItems`; `CoreTests.SyncModelTests.setupPayloadOnlyEncodesHandoffFields` |
+| App passwords use device-only Keychain storage and setup handoff excludes passwords | `CloudClientTests.keychainWritesUseDeviceOnlyItems`; `CoreTests.SyncModelTests.setupPayloadOnlyEncodesHandoffFields` |
 | Sync writes remain JSON inside configured folder; book bytes are never edited | `CloudClientTests.rejectsInvalidPathsAndLimitsMutationsToSyncJSON`; `CloudClientTests.syncJSONRejectsPathsOutsideConfiguredFolder`; `AppendixTests.progressAndRelinkLeaveBookBytesIntact` |
