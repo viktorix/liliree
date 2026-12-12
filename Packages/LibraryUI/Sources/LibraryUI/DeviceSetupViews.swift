@@ -21,7 +21,7 @@ public struct DeviceSetupCodeView: View {
                         qrImage(code)
                             .frame(maxWidth: 320)
                         VStack(spacing: 4) {
-                            Text(verbatim: account.serverURL.absoluteString)
+                            Text(verbatim: account.setupServerAddress)
                             Text(verbatim: account.loginName)
                         }
                         .font(.headline)
@@ -132,7 +132,7 @@ private struct DeviceSetupStatusView: View {
                             Button(action: confirm) { Text("Use Sync Folder", bundle: .module) }
                                 .buttonStyle(.borderedProminent)
                         case let .confirmAccount(current, next):
-                            Text("Sign out of \(current) and set up \(next) instead?", bundle: .module)
+                            Text("Sign out of \(current.setupAccountLabel) and set up \(next.setupAccountLabel) instead?", bundle: .module)
                             Button(role: .destructive, action: confirm) {
                                 Text("Sign Out and Set Up", bundle: .module)
                             }
@@ -173,6 +173,18 @@ private struct DeviceSetupStatusView: View {
     }
 }
 
+extension CloudAccount {
+    var setupServerAddress: String {
+        let address = serverURL.absoluteString
+        guard let separator = address.range(of: "://") else { return address }
+        return String(address[separator.upperBound...])
+    }
+
+    var setupAccountLabel: String {
+        String(localized: "\(loginName) on \(setupServerAddress)", bundle: .module)
+    }
+}
+
 #Preview("Setup Code") {
     NavigationStack {
         DeviceSetupCodeView(
@@ -198,7 +210,11 @@ private struct DeviceSetupStatusView: View {
 #Preview("Already Set Up") { DeviceSetupStatusView(state: .message(.alreadySetUp)) }
 #Preview("Different Folder") { DeviceSetupStatusView(state: .confirmFolder("/Reading/.liliree")) }
 #Preview("Different Account") {
-    DeviceSetupStatusView(state: .confirmAccount(current: "https://books.example", next: "https://cloud.example"))
+    let server = URL(string: "https://cloud.example")!
+    DeviceSetupStatusView(state: .confirmAccount(
+        current: CloudAccount(provider: .nextcloud, serverURL: server, loginName: "reader"),
+        next: CloudAccount(provider: .nextcloud, serverURL: server, loginName: "writer")
+    ))
 }
 #Preview("Different Login Name") {
     DeviceSetupStatusView(state: .message(.differentLogin(actual: "reader", expected: "bookworm")))

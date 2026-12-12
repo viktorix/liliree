@@ -9,7 +9,7 @@ public final class DeviceSetupModel {
         case idle
         case connecting(server: String)
         case confirmFolder(String)
-        case confirmAccount(current: String, next: String)
+        case confirmAccount(current: CloudAccount, next: CloudAccount)
         case signIn(SignInModel)
         case message(Message)
         case finished
@@ -42,6 +42,7 @@ public final class DeviceSetupModel {
     }
 
     public private(set) var state: State = .idle
+    @ObservationIgnored private var superseded = false
     @ObservationIgnored private var payload: DeviceSetupPayload?
     @ObservationIgnored private let login: any CloudLoginService
     @ObservationIgnored private let accounts: AccountStore
@@ -60,8 +61,19 @@ public final class DeviceSetupModel {
         self.browser = browser
     }
 
+    var isRunning: Bool {
+        switch state {
+        case .connecting: true
+        case let .signIn(model): model.startsAutomatically || model.phase != .idle
+        default: false
+        }
+    }
+
+    // A button action or view task from the previous sheet may still be scheduled.
+    func supersede() { superseded = true }
+
     public func receive(_ url: URL) async {
-        guard case .idle = state else { return }
+        guard !superseded, case .idle = state else { return }
         let payload: DeviceSetupPayload
         do {
             payload = try DeviceSetupLink.decode(url)
@@ -78,11 +90,14 @@ public final class DeviceSetupModel {
         }
         self.payload = payload
         if let current = accounts.account {
-            if current == Self.account(for: payload) {
+            let next = CloudAccount(provider: payload.provider, serverURL: payload.serverURL, loginName: payload.loginName)
+            if current.provider == next.provider,
+               current.loginName.utf8.elementsEqual(next.loginName.utf8),
+               Self.matchesServer(current.serverURL, next.serverURL) {
                 state = sync.savedConfiguration(for: current).folderPath == payload.syncFolderPath
                     ? .message(.alreadySetUp) : .confirmFolder(payload.syncFolderPath)
             } else {
-                state = .confirmAccount(current: current.serverURL.absoluteString, next: payload.serverURL.absoluteString)
+                state = .confirmAccount(current: current, next: next)
             }
         } else {
             await restore(payload)
@@ -90,7 +105,7 @@ public final class DeviceSetupModel {
     }
 
     public func confirm(library: LibraryStore) async {
-        guard let payload else { return }
+        guard !superseded, let payload else { return }
         switch state {
         case .confirmFolder:
             state = .connecting(server: payload.serverURL.absoluteString)
@@ -130,10 +145,10 @@ public final class DeviceSetupModel {
     }
 
     public func completedLogin(_ account: CloudAccount) {
-        guard let payload, case let .signIn(model) = state else { return }
-        let matchesLogin = account.loginName == payload.loginName
-        let matchesServer = SignInModel.serverURL(from: model.serverAddress) == payload.serverURL
-            && account.provider == payload.provider
+        guard !superseded, let payload, case let .signIn(model) = state else { return }
+        let matchesLogin = account.loginName.utf8.elementsEqual(payload.loginName.utf8)
+        let matchesServer = account.provider == payload.provider
+            && SignInModel.serverURL(from: model.serverAddress).map { Self.matchesServer($0, payload.serverURL) } == true
         do {
             if !matchesServer {
                 accounts.signedIn(account)
@@ -174,7 +189,24 @@ public final class DeviceSetupModel {
         }
     }
 
-    private static func account(for payload: DeviceSetupPayload) -> CloudAccount {
-        CloudAccount(provider: payload.provider, serverURL: payload.serverURL, loginName: payload.loginName)
+    private static func matchesServer(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let normalized = normalizedServer(lhs) else { return false }
+        return normalized == normalizedServer(rhs)
+    }
+
+    // Keep this in step with NextcloudSupport.normalizeServer, used to build the Keychain account key.
+    private static func normalizedServer(_ url: URL) -> String? {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil else { return nil }
+        components.scheme = "https"
+        components.host = host.lowercased()
+        if components.port == 443 { components.port = nil }
+        while components.percentEncodedPath.hasSuffix("/") {
+            components.percentEncodedPath.removeLast()
+        }
+        return components.url?.absoluteString
     }
 }

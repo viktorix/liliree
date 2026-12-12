@@ -248,15 +248,7 @@ struct RootView: View {
 
     @Environment(\.scenePhase) private var scenePhase
     @State private var path: [Book] = []
-    private indirect enum Sheet {
-        case settings
-        case signIn(SignInModel)
-        case scanner(returnTo: Sheet?)
-        case setup(URL, DeviceSetupModel)
-    }
-
-    @State private var sheet: Sheet?
-    @State private var queuedSetupURL: URL?
+    @State private var sheets = DeviceSetupRouter()
     @State private var restoredLibrary: ObjectIdentifier?
     @State private var importError: String?
 
@@ -282,12 +274,7 @@ struct RootView: View {
         }
         .sheet(
             item: Binding(get: { relink.question }, set: { if $0 == nil { relink.dismiss() } }),
-            onDismiss: {
-                if let url = queuedSetupURL {
-                    queuedSetupURL = nil
-                    beginDeviceSetup(url)
-                }
-            }
+            onDismiss: { sheets.relinkDidDismiss(makeModel: makeSetupModel) }
         ) { question in
             RelinkQuestionView(question: question, message: relink.message, isWorking: relink.isAnswering) { candidate in
                 Task { if let book = await relink.answer(candidate) { path = [book] } }
@@ -317,7 +304,7 @@ struct RootView: View {
             // Closing a book uploads its position.
             if new.isEmpty, !old.isEmpty { sync.flushInBackground() }
         }
-        .sheet(isPresented: Binding(get: { sheet != nil }, set: { if !$0 { sheet = nil } })) {
+        .sheet(isPresented: Binding(get: { sheets.sheet != nil }, set: { if !$0 { sheets.dismiss() } })) {
             sheetContent
         }
         .onChange(of: accounts.account) { previous, current in
@@ -354,7 +341,7 @@ struct RootView: View {
             )
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Settings", systemImage: "gearshape") { sheet = .settings }
+                        Button("Settings", systemImage: "gearshape") { sheets.showSettings() }
                     }
                 }
                 .navigationDestination(for: Book.self) { book in
@@ -365,7 +352,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var sheetContent: some View {
-        switch sheet {
+        switch sheets.sheet {
         case .settings:
             SettingsView(
                 library: library, accounts: accounts, readerSettings: readerSettings,
@@ -379,9 +366,9 @@ struct RootView: View {
             }
         case let .scanner(previous):
             DeviceSetupScanner(onCode: beginDeviceSetup) {
-                if let previous { sheet = previous } else { showSignIn() }
+                sheets.closeScanner(fallback: SignInModel(login: login))
             } onCancel: {
-                sheet = previous
+                sheets.closeScanner()
             }
             .interactiveDismissDisabled(previous != nil)
         case let .setup(url, model):
@@ -393,7 +380,7 @@ struct RootView: View {
     }
 
     private func showScanner() {
-        sheet = .scanner(returnTo: sheet)
+        sheets.showScanner()
     }
 
     /// Opens a book, first asking about re-linking if its file changed. The reader doesn't open
@@ -405,17 +392,16 @@ struct RootView: View {
     }
 
     private func showSignIn() {
-        sheet = .signIn(SignInModel(login: login))
+        sheets.showSignIn(SignInModel(login: login))
     }
 
     private func beginDeviceSetup(_ url: URL) {
-        if case .setup = sheet { return }
-        if relink.question != nil {
-            queuedSetupURL = url
-            relink.dismiss()
-        } else {
-            sheet = .setup(url, DeviceSetupModel(login: login, accounts: accounts, sync: sync))
-        }
+        let dismissRelink: (() -> Void)? = relink.question == nil ? nil : { relink.dismiss() }
+        sheets.receive(url, dismissRelink: dismissRelink, makeModel: makeSetupModel)
+    }
+
+    private func makeSetupModel() -> DeviceSetupModel {
+        DeviceSetupModel(login: login, accounts: accounts, sync: sync)
     }
 
     /// A file shared to the app ("Open in Liliree", Files "Open With") is copied into the
@@ -429,7 +415,7 @@ struct RootView: View {
         Task {
             do {
                 let book = try await library.importFile(at: url)
-                if case .settings = sheet { sheet = nil }
+                if case .settings = sheets.sheet { sheets.dismiss() }
                 openBook(book)
             } catch {
                 importError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -463,9 +449,9 @@ struct RootView: View {
     ///   or nothing matched (`MoonImportDemoView`).
     private func handleLaunchArguments() async {
         let defaults = UserDefaults.standard
-        if sheet == nil {
+        if sheets.sheet == nil {
             if defaults.bool(forKey: "LilireeShowSettings") {
-                sheet = .settings
+                sheets.showSettings()
             } else if defaults.bool(forKey: "LilireeShowSignIn") {
                 showSignIn()
             }
