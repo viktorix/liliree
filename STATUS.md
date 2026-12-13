@@ -145,7 +145,7 @@ What's done and what's blocking, per phase and package. Scope and phases are in 
 - HTTP 412 throws `preconditionFailed` and keeps folder checks cached. Missing parents invalidate checks; `.always` and `.ifAbsent` recreate and retry once, while `.ifMatch` fails without recreation.
 - The opt-in live suite from PR #55 now also checks that a GET ETag works in a conditional PUT and that versioned reads return a strong ETag without a compression suffix, or nil. All 37 CloudClient unit tests passed on macOS and on the iOS simulator. The expanded suite passed against a live Nextcloud server. See [docs/live-checks.md](docs/live-checks.md).
 - CloudClient restores a Nextcloud sign-in with one authenticated profile request when a device-only app password is available. New devices and HTTP 401 or 403 fall back to Login Flow v2. Restore leaves Keychain items untouched, including legacy synced items. The opt-in live restore check is pending.
-- CodeQL's standalone macOS build failed in NextcloudKit. The new CodeQL workflow builds CloudClient through the Liliree iOS Simulator scheme. Uploading results requires switching the repository from CodeQL default setup to advanced setup.
+- CodeQL builds CloudClient through the Liliree iOS Simulator scheme in advanced setup. Scans run weekly or on demand from `main`.
 
 ### SyncEngine
 - PR #52 fills the sync appendix test gaps, including partial offline launches, queue behavior, timestamp ties and quarantine. The simulator build and all 125 SyncEngine tests passed.
