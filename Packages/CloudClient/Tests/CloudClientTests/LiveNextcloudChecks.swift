@@ -69,7 +69,11 @@ private struct LiveSettings: Sendable {
               !parent.components.contains(where: { $0.lowercased() == ".liliree" }) else {
             throw LiveFailure.configuration
         }
-        account = CloudAccount(provider: .nextcloud, serverURL: server, loginName: user)
+        let login = environment["LILIREE_LIVE_LOGIN"] ?? user
+        guard DAVPath.isValidComponent(login), !login.contains(":") else {
+            throw LiveFailure.configuration
+        }
+        account = CloudAccount(provider: .nextcloud, serverURL: server, loginName: login)
         credential = NextcloudCredential(userID: user, appPassword: password)
         self.parent = parent
     }
@@ -91,7 +95,10 @@ private struct LiveSettings: Sendable {
             throw LiveFailure.setup
         }
 
-        let outcomes = await checkFiles(using: cloud, directory: directory)
+        let rootListed = await checkRoot(using: cloud)
+        let outcomes = [("Root listing includes the test folder and uses root-relative paths", rootListed)]
+            + (await checkFiles(using: cloud, directory: directory))
+            + (await checkDownloads(using: cloud, directory: directory))
         // A separate task keeps cleanup alive if the test task was cancelled.
         let cleaned = await Task.detached {
             for _ in 0..<2 {
@@ -107,6 +114,22 @@ private struct LiveSettings: Sendable {
 
         if !cleaned { throw LiveFailure.cleanup }
         if outcomes.contains(where: { !$0.1 }) { throw LiveFailure.checks }
+    }
+
+    private func checkRoot(using cloud: CloudClient) async -> Bool {
+        guard let items = try? await cloud.listFolder(at: "/"),
+              let topLevelFolder = parent.components.first,
+              items.contains(where: { $0.isFolder && $0.path == "/" + topLevelFolder }),
+              items.allSatisfy({ item in
+                  guard let path = try? DAVPath(item.path) else { return false }
+                  if path.components.isEmpty { return item.isFolder }
+                  return path.components.count == 1 && path.components.first != credential.userID
+              }) else { return false }
+
+        // A depth-one root listing can only show the first component of a nested parent.
+        if parent.components.count == 1 { return true }
+        let siblings = try? await cloud.listFolder(at: parent.parent.value)
+        return siblings?.contains(where: { $0.isFolder && $0.path == parent.value }) == true
     }
 
     private func checkFiles(using cloud: CloudClient, directory: String) async -> [(String, Bool)] {
@@ -176,6 +199,41 @@ private struct LiveSettings: Sendable {
         ]
     }
 
+    private func checkDownloads(using cloud: CloudClient, directory: String) async -> [(String, Bool)] {
+        let file = directory + "/download.json"
+        let missing = directory + "/missing-download.json"
+        let bytes = Data(#"{"download":true}"#.utf8)
+        let existingBytes = Data("existing local data".utf8)
+        let manager = FileManager.default
+        let localFolder = manager.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let destination = localFolder.appending(path: "download.json")
+        var downloaded = false
+        var missingPreserved = false
+
+        if (try? manager.createDirectory(at: localFolder, withIntermediateDirectories: false)) != nil {
+            defer { try? manager.removeItem(at: localFolder) }
+            do {
+                _ = try await cloud.writeFile(bytes, to: file, condition: .ifAbsent)
+                try await cloud.download(file, to: destination)
+                downloaded = try Data(contentsOf: destination) == bytes
+            } catch {
+                downloaded = false
+            }
+
+            if (try? existingBytes.write(to: destination)) != nil {
+                let missingRejected = await matches(.notFound(path: missing)) {
+                    try await cloud.download(missing, to: destination)
+                }
+                missingPreserved = missingRejected && (try? Data(contentsOf: destination)) == existingBytes
+            }
+        }
+
+        return [
+            ("Download returns the uploaded bytes", downloaded),
+            ("Missing download returns notFound and preserves the local file", missingPreserved)
+        ]
+    }
+
     private func matches(_ expected: CloudError, _ operation: () async throws -> Void) async -> Bool {
         do { try await operation(); return false }
         catch { return error as? CloudError == expected }
@@ -229,7 +287,7 @@ private enum LiveFailure: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .configuration: "Use an HTTPS Nextcloud URL, a WebDAV user ID, and an existing dedicated test parent outside the sync folder."
+        case .configuration: "Use an HTTPS Nextcloud URL, a valid WebDAV user ID and optional login name, and an existing dedicated test parent outside the sync folder."
         case .setup: "The server did not confirm creation of the new scratch folder."
         case .checks: "One or more live Nextcloud checks failed. See the result table."
         case .cleanup: "Scratch cleanup failed. Remove only the generated folder named in the result table."
