@@ -17,7 +17,8 @@ jobs:
     name: Analyze (${{ matrix.language }})
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    # Cold Swift builds under tracing can take over 35 minutes on macos-26.
+    timeout-minutes: 60
     permissions:
       contents: read
       security-events: write
