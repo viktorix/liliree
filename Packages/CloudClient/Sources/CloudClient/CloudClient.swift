@@ -2,16 +2,19 @@ import Core
 import Darwin
 import Foundation
 import NextcloudKit
+import OSLog
 
 /// An account-bound implementation of the Core file service. Persist the CloudAccount
 /// separately from this client so it can be restored using the Keychain on launch.
 public actor CloudClient: CloudFileService {
+    private static let logger = Logger(subsystem: "com.liliree.reader", category: "CloudClient")
     private let account: CloudAccount
     private let kit: NextcloudKit
     private let credentials: any NextcloudCredentialStore
     private let coverTransport: CoverTransport?
     private let folderItems: (@Sendable (DAVPath) async throws -> [CloudItem])?
     private let syncFileTransport: SyncFileTransport?
+    private let sleepBeforeRestamp: @Sendable (Duration) async throws -> Void
     private let syncFolder: DAVPath
     private let sessionID = UUID().uuidString
     private var checkedFolders: Set<DAVPath> = []
@@ -41,7 +44,8 @@ public actor CloudClient: CloudFileService {
         credentials: any NextcloudCredentialStore,
         coverTransport: CoverTransport? = nil,
         folderItems: (@Sendable (DAVPath) async throws -> [CloudItem])? = nil,
-        syncFileTransport: SyncFileTransport? = nil
+        syncFileTransport: SyncFileTransport? = nil,
+        sleepBeforeRestamp: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) throws {
         guard account.provider == .nextcloud, !account.loginName.isEmpty else {
             throw CloudError.unauthorized
@@ -53,6 +57,7 @@ public actor CloudClient: CloudFileService {
         self.coverTransport = coverTransport
         self.folderItems = folderItems
         self.syncFileTransport = syncFileTransport
+        self.sleepBeforeRestamp = sleepBeforeRestamp
         syncFolder = try DAVPath(syncConfiguration.folderPath)
         kit = NextcloudSupport.makeKit()
     }
@@ -189,7 +194,9 @@ public actor CloudClient: CloudFileService {
             canCreateParents = true
             headers = ["If-None-Match": "*"]
         }
-        for attempt in 1...2 {
+        var retriedMissingParent = false
+        var restampAttempts = 0
+        while true {
             do {
                 for folder in folders {
                     try await requireFolder(at: folder, root: root, createIfMissing: canCreateParents)
@@ -206,13 +213,23 @@ public actor CloudClient: CloudFileService {
             if status == 409 || status == 404 {
                 clearFolderCache()
                 guard canCreateParents else { throw CloudError.preconditionFailed(path: path.value) }
-                if attempt == 1 { continue }
+                if !retriedMissingParent {
+                    retriedMissingParent = true
+                    continue
+                }
             }
             try NextcloudSupport.check(result.error, path: path.value)
-            return result.response?.value(forHTTPHeaderField: "ETag")
+            let etag = result.response?.value(forHTTPHeaderField: "ETag")
                 ?? result.response?.value(forHTTPHeaderField: "OC-ETag")
+            guard let matchedETag = headers["If-Match"], etag == matchedETag else { return etag }
+            guard restampAttempts < 2 else { return nil }
+
+            // Nextcloud #63994 can reuse the ETag until the server's next whole second.
+            try await sleepBeforeRestamp(.milliseconds(1100))
+            try Task.checkCancellation()
+            restampAttempts += 1
+            Self.logger.debug("Update kept its ETag; re-stamping (attempt \(restampAttempts, privacy: .public))")
         }
-        return nil
     }
 
     private func uploadSyncFile(
