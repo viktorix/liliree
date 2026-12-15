@@ -1,5 +1,6 @@
 import Core
 import Foundation
+import Synchronization
 import NextcloudKit
 import os
 import Testing
@@ -217,6 +218,7 @@ private actor SyncFolderStorage {
     private let readHeaders: [String: String]
     private let writeHeaders: [String: String]
     private let successWriteStatus: Int
+    private var writeResponses: [(status: Int, headers: [String: String])]
     private(set) var readRequests: [[String: String]] = []
     private(set) var writeRequests: [[String: String]] = []
     private(set) var writtenData: [Data] = []
@@ -228,7 +230,8 @@ private actor SyncFolderStorage {
 
     init(
         missingFolders: Set<String> = [], missingParentStatus: Int = 409, forcedWriteStatus: Int? = nil,
-        readHeaders: [String: String] = [:], writeHeaders: [String: String] = [:], successWriteStatus: Int = 204
+        readHeaders: [String: String] = [:], writeHeaders: [String: String] = [:], successWriteStatus: Int = 204,
+        writeResponses: [(status: Int, headers: [String: String])] = []
     ) {
         self.missingFolders = missingFolders
         self.missingParentStatus = missingParentStatus
@@ -236,6 +239,7 @@ private actor SyncFolderStorage {
         self.readHeaders = readHeaders
         self.writeHeaders = writeHeaders
         self.successWriteStatus = successWriteStatus
+        self.writeResponses = writeResponses
     }
 
     func folderItems(_ folder: DAVPath) -> [CloudItem] {
@@ -276,9 +280,16 @@ private actor SyncFolderStorage {
         fileWrites.append(path.value)
         writeRequests.append(options.customHeader ?? [:])
         writtenData.append(data)
-        let status = forcedWriteStatus ?? (missingFolders.contains(path.parent.value) ? missingParentStatus : successWriteStatus)
+        let status: Int
+        let headers: [String: String]
+        if writeResponses.isEmpty {
+            status = forcedWriteStatus ?? (missingFolders.contains(path.parent.value) ? missingParentStatus : successWriteStatus)
+            headers = writeHeaders
+        } else {
+            (status, headers) = writeResponses.removeFirst()
+        }
         return CloudClient.SyncFileResponse(
-            response: try response(status: status, headers: writeHeaders),
+            response: try response(status: status, headers: headers),
             error: (200..<300).contains(status) ? .success : NKError(errorCode: status)
         )
     }
@@ -296,13 +307,20 @@ private actor SyncFolderStorage {
     }
 }
 
-private func cachedSyncFolderClient(_ storage: SyncFolderStorage) throws -> CloudClient {
+private func cachedSyncFolderClient(
+    _ storage: SyncFolderStorage,
+    sleepBeforeRestamp: @escaping @Sendable (Duration) async throws -> Void = { _ in
+        Issue.record("Unexpected re-stamp wait")
+    }
+) throws -> CloudClient {
     let transport = CloudClient.SyncFileTransport(
         read: { try await storage.readResponse($0, options: $1) },
         write: { try await storage.write($0, path: $1, options: $2) },
         createFolder: { await storage.createFolder($0) }
     )
-    return try syncFolderClient(.init(), syncFileTransport: transport) { await storage.folderItems($0) }
+    return try syncFolderClient(.init(), syncFileTransport: transport, sleepBeforeRestamp: sleepBeforeRestamp) {
+        await storage.folderItems($0)
+    }
 }
 
 private enum SyncFolderProbe: Error {
@@ -312,6 +330,7 @@ private enum SyncFolderProbe: Error {
 private func syncFolderClient(
     _ configuration: SyncConfiguration,
     syncFileTransport: CloudClient.SyncFileTransport? = nil,
+    sleepBeforeRestamp: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
     folderItems: @escaping @Sendable (DAVPath) async throws -> [CloudItem]
 ) throws -> CloudClient {
     let account = CloudAccount(
@@ -322,7 +341,7 @@ private func syncFolderClient(
     credentials.save(NextcloudCredential(userID: "reader", appPassword: "test-password"), for: account)
     return try CloudClient(
         account: account, syncConfiguration: configuration, credentials: credentials,
-        folderItems: folderItems, syncFileTransport: syncFileTransport
+        folderItems: folderItems, syncFileTransport: syncFileTransport, sleepBeforeRestamp: sleepBeforeRestamp
     )
 }
 
@@ -420,6 +439,86 @@ func ifMatchSendsQuotedETagAndReturnsNewETag(status: Int) async throws {
     #expect(await storage.writeRequests == [["If-Match": etag]])
     #expect(await storage.writtenData == [data])
     #expect(await storage.createdFolders.isEmpty)
+}
+
+@Test(arguments: [0, 1, 2])
+func restampsUpdateWithUnchangedETag(unchangedRestamps: Int) async throws {
+    let oldETag = #""old-version""#
+    let newETag = #""new-version""#
+    let path = "/.liliree/progress/book.json"
+    let data = Data(#"{"percent":50}"#.utf8)
+    let unchanged = (204, ["ETag": oldETag])
+    var responses = Array(repeating: unchanged, count: 1 + unchangedRestamps)
+    if unchangedRestamps < 2 {
+        responses.append((204, ["OC-ETag": newETag]))
+    }
+    let storage = SyncFolderStorage(writeResponses: responses)
+    let waits = Mutex<[Duration]>([])
+    let cloud = try cachedSyncFolderClient(storage) { duration in
+        #expect(duration >= .milliseconds(1100))
+        let waitCount = waits.withLock { durations in
+            durations.append(duration)
+            return durations.count
+        }
+        #expect(await storage.fileWrites == Array(repeating: path, count: waitCount))
+    }
+
+    let result = try await cloud.writeFile(data, to: path, condition: .ifMatch(oldETag))
+
+    #expect(result == (unchangedRestamps == 2 ? nil : newETag))
+    #expect(waits.withLock { $0.count } == responses.count - 1)
+    #expect(await storage.fileWrites == Array(repeating: path, count: responses.count))
+    #expect(await storage.writtenData == Array(repeating: data, count: responses.count))
+    #expect(await storage.writeRequests == Array(repeating: ["If-Match": oldETag], count: responses.count))
+}
+
+@Test(arguments: [412, 500])
+func restampPropagatesWriteFailure(status: Int) async throws {
+    let etag = #""old-version""#
+    let path = "/.liliree/progress/book.json"
+    let storage = SyncFolderStorage(writeResponses: [(204, ["ETag": etag]), (status, [:])])
+    let cloud = try cachedSyncFolderClient(storage) { _ in }
+    let error: CloudError = status == 412 ? .preconditionFailed(path: path) : .server(statusCode: status)
+
+    await #expect(throws: error) {
+        try await cloud.writeFile(Data(), to: path, condition: .ifMatch(etag))
+    }
+    #expect(await storage.writeRequests == [["If-Match": etag], ["If-Match": etag]])
+}
+
+@Test(arguments: [WriteCondition.always, .ifAbsent])
+func writesWithoutIfMatchDoNotRestamp(condition: WriteCondition) async throws {
+    let etag = #""version""#
+    let path = "/.liliree/progress/book.json"
+    let storage = SyncFolderStorage(writeHeaders: ["ETag": etag], successWriteStatus: 201)
+    let cloud = try cachedSyncFolderClient(storage)
+
+    let result = try await cloud.writeFile(Data(), to: path, condition: condition)
+
+    #expect(result == etag)
+    #expect(await storage.writeRequests == [condition == .ifAbsent ? ["If-None-Match": "*"] : [:]])
+}
+
+@Test func cancellingRestampWaitDoesNotSendAnotherPut() async throws {
+    let etag = #""version""#
+    let path = "/.liliree/progress/book.json"
+    let storage = SyncFolderStorage(writeHeaders: ["ETag": etag])
+    let (waitStarted, signal) = AsyncStream<Void>.makeStream()
+    let cloud = try cachedSyncFolderClient(storage) { _ in
+        signal.yield(())
+        try await Task.sleep(for: .seconds(600))
+    }
+    let write = Task {
+        defer { signal.finish() }
+        return try await cloud.writeFile(Data(), to: path, condition: .ifMatch(etag))
+    }
+    defer { write.cancel() }
+    var waits = waitStarted.makeAsyncIterator()
+    let started = await waits.next() != nil
+    write.cancel()
+    #expect(started)
+    await #expect(throws: CancellationError.self) { try await write.value }
+    #expect(await storage.fileWrites == [path])
 }
 
 @Test(arguments: [WriteCondition.always, .ifMatch("\"stale\""), .ifAbsent])
