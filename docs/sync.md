@@ -304,6 +304,8 @@ With usable etags, every upload follows this sequence:
 
 With usable etags, a write based on a stale copy fails rather than replacing a concurrent edit. The retry then applies the conflict rule; last-write-wins can still discard one edit. If a provider explicitly rejects conditional writes, Liliree retains the queued change. If a provider returns an existing file without a usable etag, the engine makes an unconditional write and records its path in local `shared.json`. That write can race. The shipped provider is Nextcloud; live server checks of its conditional-write responses are still outstanding.
 
+**Known server issue.** Nextcloud can keep the same ETag when a file is updated within the same server second ([nextcloud/server#63994](https://github.com/nextcloud/server/issues/63994)). CloudClient detects the unchanged tag on a conditional update and re-stamps the file after waiting 1.1 seconds. A stale write from another device can still be accepted during that roughly one-second window.
+
 ### Rules per file
 
 | Data | Rule | Timestamp used | Tie |
